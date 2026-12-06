@@ -751,7 +751,7 @@ bool PresentWindow::IsOutdated() {
     const bool legacy_mode =
         (Common::TraceMarkers::Experiments() & Common::TraceMarkers::LegacyPresentMode) != 0;
     return std::exchange(legacy_present_mode, legacy_mode) != legacy_mode ||
-           swapchain.IsOutputOutdated();
+           swapchain.IsOutputOutdated() || swapchain.IsPresentModeOutdated();
 }
 
 bool PresentWindow::AcquireAhead(std::chrono::nanoseconds patience, std::stop_token token) {
@@ -931,6 +931,9 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
         recreate_swapchain(false);
     }
 #endif
+    if (swapchain.IsPresentModeOutdated()) [[unlikely]] {
+        recreate_swapchain(false);
+    }
 
 #ifndef ANDROID
     const bool use_vsync = Settings::values.use_vsync.GetValue();
