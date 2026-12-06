@@ -42,6 +42,10 @@ public:
     /// Whether it was made for another output resolution than the settings ask for by now
     bool IsOutputOutdated() const;
 
+    /// Whether it was made for a present mode other than the speed limit asks for by now (one
+    /// that waits for the display at the normal speed, one that does not above it)
+    bool IsPresentModeOutdated() const;
+
     /// Native output: the share of the display's lines and columns the screens take up in the
     /// game's own pixels, for the images to be that much smaller; 0 for none. Any thread.
     void SetNativeScale(float scale);
@@ -150,6 +154,9 @@ private:
     /// Sets the best available present mode
     void SetPresentMode();
 
+    /// Whether a speed limit wants images shown without waiting for the display
+    static bool WantsUnpacedPresent(double frame_limit);
+
     /// Sets the surface properties according to device capabilities
     void SetSurfaceProperties();
 
@@ -188,6 +195,9 @@ private:
     u32 frame_index = 0;
     bool needs_recreation = true;
     bool low_refresh_rate;
+    /// Whether the speed limit chose the present mode, and which way it was taken then
+    bool speed_decides_mode = false;
+    bool applied_unpaced = false;
 };
 
 } // namespace Vulkan
