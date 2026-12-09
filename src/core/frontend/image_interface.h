@@ -10,6 +10,10 @@
 #include <dds-ktx.h>
 #include "common/common_types.h"
 
+namespace FileUtil {
+class IOFile;
+}
+
 namespace Frontend {
 
 /**
@@ -23,6 +27,8 @@ public:
     virtual bool DecodePNG(std::vector<u8>& dst, u32& width, u32& height, std::span<const u8> src);
     virtual bool DecodeDDS(std::vector<u8>& dst, u32& width, u32& height, ddsktx_format& format,
                            std::span<const u8> src);
+    bool ReadKTX1Mip(std::vector<u8>& dst, u32& width, u32& height, ddsktx_format& format,
+                     FileUtil::IOFile& file, u32 mip);
     virtual bool EncodePNG(const std::string& path, u32 width, u32 height, std::span<const u8> src);
 };
 

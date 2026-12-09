@@ -109,6 +109,7 @@ RasterizerCache<T>::RasterizerCache(Memory::MemorySystem& memory_,
 
 template <class T>
 RasterizerCache<T>::~RasterizerCache() {
+    custom_tex_manager.CancelUploads(this);
     ClearAll(false);
 }
 
@@ -2231,8 +2232,14 @@ bool RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 s
 
         // Look for a valid surface to copy from.
         const SurfaceParams params = surface.FromInterval(interval);
+        // Resolve compressed replacements from the guest hash. A cached image could still be
+        // awaiting upload, and copying its color alone would miss its replacement normal map.
+        const bool compressed_replacement =
+            surface.IsCustom() && IsCustomFormatCompressed(surface.custom_format);
         const SurfaceId copy_surface_id =
-            FindMatch<MatchFlags::Copy>(params, ScaleMatch::Ignore, interval);
+            compressed_replacement
+                ? SurfaceId{}
+                : FindMatch<MatchFlags::Copy>(params, ScaleMatch::Ignore, interval);
         if (copy_surface_id && copy_surface_id != surface_id) {
             Surface& copy_surface = slot_surfaces[copy_surface_id];
             const SurfaceInterval copy_interval = copy_surface.GetCopyableInterval(params);
@@ -2272,9 +2279,8 @@ bool RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 s
             continue;
         }
 
-        // Try to find surface in cache with different format
-        // that can can be reinterpreted to the requested format.
-        if (ValidateByReinterpretation(surface, params, interval)) {
+        // Incompatible GPU images cannot supply replacement data. Recheck the guest hash below.
+        if (!compressed_replacement && ValidateByReinterpretation(surface, params, interval)) {
             CITRA_FRAME_DUMP("cache reinterpret -> {} {}x{} t{} @{:08X}",
                              PixelFormatAsString(surface.pixel_format), params.width, params.height,
                              static_cast<u32>(surface.type), params.addr);
@@ -2287,7 +2293,8 @@ bool RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 s
         // the host GPU. Not for a caller that can do without the old contents (allow_download
         // unset, a texture copy with gaps): the conversion goes through the whole range, most
         // of which that caller is about to write.
-        if (allow_download && ValidateByRelayout(surface_id, params.GetInterval())) {
+        if (allow_download && !compressed_replacement &&
+            ValidateByRelayout(surface_id, params.GetInterval())) {
             notify_validated(params.GetInterval());
             continue;
         }
@@ -2325,7 +2332,8 @@ bool RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 s
     // Filtered mipmaps often look really bad. We can achieve better quality by
     // generating them from the base level.
     Surface& surface = slot_surfaces[surface_id];
-    if (!surface.res_scale.IsNative() && level != 0) {
+    // Custom images prepare any generated fallback levels before uploading authored mips.
+    if (!surface.IsCustom() && !surface.res_scale.IsNative() && level != 0) {
         runtime.GenerateMipmaps(surface);
     }
     return true;
@@ -2414,6 +2422,11 @@ bool RasterizerCache<T>::UploadCustomSurface(SurfaceId surface_id, SurfaceInterv
     Surface& surface = slot_surfaces[surface_id];
     const SurfaceParams load_info = surface.FromInterval(interval);
     ASSERT(load_info.addr >= surface.addr && load_info.end <= surface.end);
+    const u32 level = surface.LevelOf(load_info.addr);
+    // A partial base validation must not replace the request for the whole level.
+    if (level == 0 && load_info.GetInterval() != surface.LevelInterval(0)) {
+        return surface.IsCustom();
+    }
 
     MemoryRef source_ptr = memory.GetPhysicalRef(load_info.addr);
     if (!source_ptr) [[unlikely]] {
@@ -2427,8 +2440,10 @@ bool RasterizerCache<T>::UploadCustomSurface(SurfaceId surface_id, SurfaceInterv
         load_info.end - load_info.addr};
     const u64 hash = ComputeHash(load_info, upload_data);
 
-    const u32 level = surface.LevelOf(load_info.addr);
     Material* material = custom_tex_manager.GetMaterial(hash);
+    if (level == 0) {
+        surface.pending_custom_base = material && !material->IsFailed() ? material : nullptr;
+    }
 
     if (!material) {
         return surface.IsCustom();
@@ -2442,11 +2457,13 @@ bool RasterizerCache<T>::UploadCustomSurface(SurfaceId surface_id, SurfaceInterv
 
     // Decode finishes on a later frame, so the callback checks the slot again before uploading
     const SurfaceParams expected_surface = surface;
+    const Material* expected_base =
+        surface.pending_custom_base ? surface.pending_custom_base : surface.material;
 
-    const auto upload = [this, level, surface_id, material, expected_surface, load_info,
-                         hash]() -> bool {
+    const auto upload = [this, level, surface_id, material, expected_surface, expected_base,
+                         load_info, hash]() -> CustomUploadResult {
         if (!slot_surfaces.contains(surface_id)) {
-            return false;
+            return CustomUploadResult::Discard;
         }
 
         // A live slot may now hold another texture, or this one may have been unregistered.
@@ -2459,41 +2476,48 @@ bool RasterizerCache<T>::UploadCustomSurface(SurfaceId surface_id, SurfaceInterv
             target.is_tiled == expected_surface.is_tiled &&
             target.texture_type == expected_surface.texture_type &&
             target.pixel_format == expected_surface.pixel_format;
-        if (False(target.flags & SurfaceFlagBits::Registered) || !same_guest ||
-            !runtime.SupportsCustomFormat(material->format)) {
-            return false;
+        if (False(target.flags & SurfaceFlagBits::Registered) || !same_guest) {
+            return CustomUploadResult::Discard;
+        }
+        if (level == 0) {
+            if (target.pending_custom_base != material) {
+                return CustomUploadResult::Discard;
+            }
+            target.pending_custom_base = nullptr;
+        } else {
+            // Only the base replacement can allocate the image for its mip levels.
+            if (const Material* pending = target.pending_custom_base) {
+                if (pending->IsFailed()) {
+                    target.pending_custom_base = nullptr;
+                    return CustomUploadResult::Discard;
+                }
+                if (!expected_base || expected_base == pending) {
+                    return CustomUploadResult::WaitForBase;
+                }
+                return CustomUploadResult::Discard;
+            }
+            if (!target.IsCustom() || (expected_base && target.material != expected_base)) {
+                return CustomUploadResult::Discard;
+            }
+            const u32 mip_width = std::max(1u, target.material->width >> level);
+            const u32 mip_height = std::max(1u, target.material->height >> level);
+            if (material->format != target.custom_format || material->width != mip_width ||
+                material->height != mip_height) {
+                return CustomUploadResult::Discard;
+            }
+        }
+        if (!runtime.SupportsCustomFormat(material->format)) {
+            return CustomUploadResult::Discard;
         }
 
-        // Guest pixels can change without a new surface. Drop the material when they no longer
-        // match the hash captured at queue time
+        // Guest pixels can change without a new surface. Drop stale uploads.
         MemoryRef source_ptr = memory.GetPhysicalRef(load_info.addr);
         if (!source_ptr) {
-            return false;
+            return CustomUploadResult::Discard;
         }
         const auto upload_data = source_ptr.GetWriteBytes(load_info.end - load_info.addr);
         if (ComputeHash(load_info, upload_data) != hash) {
-            return false;
-        }
-
-        // Each mip is its own material and only the base material may allocate the image. A mip
-        // that arrives first would size that image to the mip
-        if (level != 0) {
-            if (!target.IsCustom()) {
-                return false;
-            }
-            u32 mip_width = target.material->width >> level;
-            u32 mip_height = target.material->height >> level;
-            if (mip_width == 0) {
-                mip_width = 1;
-            }
-            if (mip_height == 0) {
-                mip_height = 1;
-            }
-            if (target.material != material &&
-                (material->format != target.custom_format || material->width != mip_width ||
-                 material->height != mip_height)) {
-                return false;
-            }
+            return CustomUploadResult::Discard;
         }
 
         // Queuing set this flag on the old surface. Set it again for a surface that was
@@ -2501,8 +2525,15 @@ bool RasterizerCache<T>::UploadCustomSurface(SurfaceId surface_id, SurfaceInterv
         target.flags |= SurfaceFlagBits::Custom;
         // A new base material replaces the image in this slot. The previous image is sentenced
         // and the page table keeps surface_id
-        if (!target.IsCustom() || (level == 0 && target.material != material)) {
-            const SurfaceBase old_surface{target};
+        const bool replace_base = !target.IsCustom() || (level == 0 && target.material != material);
+        const bool generate_custom_mips = custom_tex_manager.SkipMipmaps();
+        if (replace_base) {
+            SurfaceBase old_surface{target};
+            if (generate_custom_mips) {
+                old_surface.flags |= SurfaceFlagBits::GenerateCustomMipmaps;
+            } else {
+                old_surface.flags &= ~SurfaceFlagBits::GenerateCustomMipmaps;
+            }
             const SurfaceId old_id =
                 slot_surfaces.swap_and_insert(surface_id, runtime, old_surface, material);
             Surface& replaced = slot_surfaces[old_id];
@@ -2519,12 +2550,17 @@ bool RasterizerCache<T>::UploadCustomSurface(SurfaceId surface_id, SurfaceInterv
         // swap_and_insert can grow slot_surfaces, so the reference above may be dangling
         Surface& custom_surface = slot_surfaces[surface_id];
         custom_surface.UploadCustom(material, level);
-        if (custom_tex_manager.SkipMipmaps()) {
+        // Fill gaps on a newly allocated filtered image. The authored levels upload after
+        // the base, so mip generation cannot overwrite them.
+        const bool generate_fallback =
+            replace_base && custom_surface.levels > 1 && !custom_surface.res_scale.IsNative() &&
+            !IsCustomFormatCompressed(custom_surface.custom_format);
+        if (generate_custom_mips || generate_fallback) {
             runtime.GenerateMipmaps(custom_surface);
         }
-        return true;
+        return CustomUploadResult::Uploaded;
     };
-    return custom_tex_manager.Decode(material, std::move(upload));
+    return custom_tex_manager.Decode(this, material, std::move(upload));
 }
 
 template <class T>
@@ -3287,6 +3323,7 @@ void RasterizerCache<T>::UnregisterSurface(SurfaceId surface_id) {
     }
 
     surface.flags &= ~SurfaceFlagBits::Registered;
+    surface.pending_custom_base = nullptr;
     UpdatePagesCachedCount(surface.addr, surface.size, -1);
     ForEachPage(surface.addr, surface.size, [this, surface_id](u64 page) {
         const auto page_it = page_table.find(page);
