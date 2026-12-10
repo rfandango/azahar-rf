@@ -296,9 +296,7 @@ void Swapchain::SetPresentMode() {
         return;
     }
 
-    const bool use_vsync =
-        Settings::values.use_vsync.GetValue() &&
-        !(Common::TraceMarkers::Experiments() & Common::TraceMarkers::LegacyPresentMode);
+    const bool use_vsync = Settings::values.use_vsync.GetValue();
     const auto find_mode = [&modes](vk::PresentModeKHR requested) {
         const auto it =
             std::find_if(modes.begin(), modes.end(),
@@ -371,15 +369,11 @@ void Swapchain::SetSurfaceProperties() {
     // into them is turned instead (see GetPreRotation). Otherwise upright if possible.
     transform = vk::SurfaceTransformFlagBitsKHR::eIdentity;
     pre_rotation = 0;
-    const bool turn_here =
-        (Common::TraceMarkers::Experiments3() & Common::TraceMarkers::LegacyDisplayRotation) == 0;
-    if (turn_here && capabilities.currentTransform == vk::SurfaceTransformFlagBitsKHR::eRotate90) {
+    if (capabilities.currentTransform == vk::SurfaceTransformFlagBitsKHR::eRotate90) {
         pre_rotation = 90;
-    } else if (turn_here &&
-               capabilities.currentTransform == vk::SurfaceTransformFlagBitsKHR::eRotate180) {
+    } else if (capabilities.currentTransform == vk::SurfaceTransformFlagBitsKHR::eRotate180) {
         pre_rotation = 180;
-    } else if (turn_here &&
-               capabilities.currentTransform == vk::SurfaceTransformFlagBitsKHR::eRotate270) {
+    } else if (capabilities.currentTransform == vk::SurfaceTransformFlagBitsKHR::eRotate270) {
         pre_rotation = 270;
     }
     if (pre_rotation != 0) {

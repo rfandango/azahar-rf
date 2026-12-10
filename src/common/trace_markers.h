@@ -28,157 +28,48 @@ namespace Common::TraceMarkers {
 /// `adb shell setprop debug.azahar.experiment <sum of values>`. Polled once per VBlank.
 /// Always zero outside profiling builds.
 enum Experiment : std::uint32_t {
-    LegacyDepthWrite = 1,          ///< Fragment shaders always write depth, as before
     SkipEffectDraws = 2,           ///< Drop unlit draws that test depth without writing it (glows,
                                    ///< particles and other blended effects)
     SkipLitDraws = 4,              ///< Drop draws that use fragment lighting
     SkipFlatDraws = 8,             ///< Drop unlit draws without depth test (2D overlays)
     DumpShaders = 16,              ///< Save shaders generated from now on next to the frame dumps
     SkipUnlitSolidDraws = 32,      ///< Drop unlit draws that test and write depth
-    LegacyAttachments = 64,        ///< Bind only the attachments each draw uses, and start a new
-                                   ///< render pass whenever the area drawn to changes, as before
-    LegacyTexCopyGap = 128,        ///< Texture copies load their output gap first, as before
     GenericVertexShaders = 256,    ///< Vertex shaders test bool uniforms at run time, as before
-    LegacyHiddenDisplay = 512,     ///< Render to the secondary window while it is hidden, as before
-    LegacyFullScaleTargets = 1024, ///< Render targets that the game shrinks when it displays
-                                   ///< them get the full resolution scale, as before
-    LegacyLayoutReadback = 2048,   ///< Surfaces with a different layout exchange their contents
-                                   ///< through guest memory, as before
-    LegacyThreadPlacement = 4096,  ///< Android: the emulation thread may run on any core, as
-                                   ///< before
     LogPresents = 8192,            ///< Log every image the display reports, for the hitch tracker
-    LegacyPresentRepeats = 16384,  ///< Compose and present an image at every VBlank, also when
-                                   ///< nothing on the screens changed, as before
-    LegacyPresentMode = 32768,     ///< Queue images as with V-Sync off, the former default on
-                                   ///< Android
     NoPresentTimes = 65536,        ///< Do not ask the display for a time for each image
     NoDisplayRateLock = 131072,    ///< Do not keep emulated VBlanks in step with the display
     NoJitCodeCache = 262144,       ///< Do not keep recompiled code for reuse. Read when a title
                                    ///< starts or a save state is loaded.
-    LegacyRightEyeSkip = 524288,   ///< "Disable right eye render" goes by the order of command
-                                   ///< lists and transfers, as before, not by which results
-                                   ///< reach the screen
-    LegacyAudioOutput = 1048576,   ///< The audio device is handed what is queued as it comes,
-                                   ///< and the last sample again when nothing is, as before
     InjectHitches = 2097152,       ///< Hold the emulation up for 30 ms once a second, to see how
                                    ///< what depends on its pace copes with frames that come late
     RealtimeAudio = 4194304,       ///< As the "Enable Realtime Audio" setting: sound is produced in
                                    ///< step with real time, however slowly the game runs
-    LegacyFrameHandoff = 8388608,  ///< Vulkan: the emulation waits for the render thread at every
-                                   ///< VBlank, and images are handed to the display on the queue
-                                   ///< rendering is submitted to, as before
-    LegacyOpaqueBlend = 16777216,  ///< Vulkan: a blend function that only copies the source is
-                                   ///< passed to the driver as blending, as before. Read when a
-                                   ///< pipeline is built, so set it before the game starts.
-    LegacyScissor = 33554432,      ///< Vulkan: fragment shaders test the scissor that keeps what is
-                                   ///< inside a rectangle and drop what is outside, as before
-    /// Shadow maps are rendered at the resolution scale, as before
-    LegacyShadowMapScale = 67108864,
     /// Vulkan: all the arithmetic of fragment shaders is marked as needing no more than half
     /// precision, to measure what that is worth. Renders incorrectly.
     RelaxedShaderPrecision = 134217728,
     /// Fragment shaders leave out fragment lighting and use a fixed colour in its place, to
     /// measure what the lighting of a lit fragment costs. Renders incorrectly.
     SkipLightingMath = 268435456,
-    /// Fragment shaders work out the level of detail for every texture sample, also of
-    /// textures that have one level only, as before
-    LegacyTextureLod = 536870912,
-    /// Vulkan: every RGBA8 surface is created with storage usage and an R32 view format, in
-    /// case it becomes a shadow map, as before. Read when a surface is created, so set it
-    /// before the game starts.
-    LegacyStorageUsage = 1073741824,
-    /// Vulkan: a draw that writes no colour keeps the fragment shader of its lighting and
-    /// combiner state, as before
-    LegacyColourlessShader = 2147483648,
 };
 
 /// More of the same, in a property of their own (`debug.azahar.experiment2`) now that the
 /// first has no bits left.
 enum Experiment2 : std::uint32_t {
-    /// A game that renders faster than the display shows is left to, as before
-    LegacyRenderPace = 1,
-    /// Work nobody sees: copies, transfers and fills that come up more than once are told
-    /// apart by counting from where the frame began, as before
-    LegacyWorkNaming = 2,
-    /// A title that asks for the New 3DS's 804 MHz processor clock gets as much emulated CPU
-    /// time as one for the Old 3DS, as before. Read when the title starts.
-    LegacyProcessorClock = 4,
     /// When the emulation is late with the sound, the device goes without until it comes, as
     /// before: no frames are mixed ahead of it
     NoAudioAhead = 8,
-    /// The audio device is closed and opened again each time settings are applied anew, as
-    /// before
-    LegacySinkReload = 16,
     /// Vulkan: a pipeline is built in one piece, its shader stages compiled together, as
     /// before, also where the driver can build the stages one by one and keep each. Read
     /// when a pipeline is first asked for.
     MonolithicPipelines = 32,
-    /// Vulkan, with shaders compiled in the background: every draw of two triangles at the
-    /// most holds the render thread up until its pipeline is built, as before
-    LegacySmallDrawWait = 64,
     /// Vulkan: a pipeline put together from separately built stages is built again in one
     /// piece in the background and that one drawn with from then on, and a pipeline the
     /// driver's cache holds in one piece is taken from there, as before. Read when a pipeline
     /// is built.
     RebuildPipelinesInOnePiece = 128,
-    /// Vulkan: a pipeline whose shaders are still being compiled is not queued for building
-    /// until a later draw asks for it again, as before
-    LegacyPipelineQueueing = 256,
     /// A title that asks for the New 3DS's 804 MHz processor clock gets all of that emulated
     /// CPU time whether the host can deliver it in real time or not, as before
     FixedProcessorClock = 512,
-    /// Work nobody sees: a draw counts as writing and reading all of its target and all of
-    /// each texture, as before, not only the rows its viewport and scissor confine it to
-    LegacyWholeTargetWork = 1024,
-    /// Vulkan: a fill that is brought to a target as a draw gets it ready is a clear by
-    /// itself, which the render pass of the draw then loads, as before; the pass does not
-    /// do it as it begins
-    LegacyClearBeforePass = 8192,
-    /// Fragment shaders round every combiner stage's result and the final colour to 1/255
-    /// also where the value is rounded already, as before. Shaders made with this are kept
-    /// apart and in memory only.
-    LegacyStageRounding = 16384,
-    /// Every system call is timed and every switch between emulated cores sets process, page
-    /// table and recompiler anew, as before
-    LegacyEmulationOverheads = 65536,
-    /// The recompiler's dispatcher calls out for the block of every guest return and
-    /// indirect branch, as before, without looking in its table of recent ones first. Read
-    /// when a recompiler is set up.
-    LegacyDispatcher = 131072,
-    /// The recompiled code looks every address up in the page table, as before, also where
-    /// it would reach the emulated memory through the host's own address translation, a
-    /// second view of each emulated address space (Common::AddressSpaceView): Android on
-    /// arm64. Read when the emulated system is set up.
-    LegacyMemoryAccess = 262144,
-    /// Every read the game makes on a page a texture or target is cached on is announced to
-    /// the rasterizer, as before, also where it holds nothing newer than the emulated memory
-    /// (VideoCore::RasterizerCache::NoteCpuRead)
-    LegacyCachedPageReads = 4194304,
-    /// Every draw looks its render target up in the cache, as before, also one into the
-    /// target of the draw before it (VideoCore::RasterizerCache::GetFramebufferSurfaces)
-    LegacyTargetLookup = 8388608,
-    /// Every draw looks each of its textures up in the cache, as before, also one that was
-    /// looked up this frame with the cache as it still is
-    /// (VideoCore::RasterizerCache::GetTextureSurface)
-    LegacyTextureLookup = 16777216,
-    /// Vulkan: every draw has its pipeline looked up by the hash of all its state, as
-    /// before, also one that asks for the pipeline the draw before it used
-    LegacyPipelineLookup = 33554432,
-    /// Vulkan: every draw takes a descriptor set for its textures and writes it, as before,
-    /// also one whose texture units hold what the draw before it had
-    LegacyTextureSets = 134217728,
-    /// Every write the game makes on a page a surface is cached on is announced to the
-    /// rasterizer, as before, also one that touches nothing a surface covers
-    /// (Memory::MemorySystem::RasterizerSetSurfaceCells)
-    LegacyWriteAnnouncements = 268435456,
-    /// Vulkan: every draw has its shaders looked up from the registers and its index data
-    /// scanned, as before, also one whose registers are as they were for a draw before it
-    /// (RasterizerVulkan::DrawSite)
-    LegacyDrawResolve = 536870912,
-    /// The command lists, fills and transfers a game sends are decoded on the emulation
-    /// thread, where the game hands them over, as before; not on a thread of their own while
-    /// the game goes on (VideoCore::GPU::Submit). Read when the emulated GPU is set up.
-    LegacyGpuDecoding = 1073741824,
     /// With the decoder thread: the game gets the interrupt that says a command is done when
     /// the host is done with it, not when it hands the command over. As it is otherwise, the
     /// game is told at hand-over, with the delay the command at that place of its frame took
@@ -194,20 +85,11 @@ enum Experiment2 : std::uint32_t {
     /// from them" and "of those" of the hitch summary. Costs a few percent of the emulation
     /// thread.
     MeasureCommandLists = 67108864,
-    /// Vulkan: every draw copies its vertex and index data to a buffer of the renderer, as
-    /// before, also where the emulated system's memory is a buffer of the host GPU as well,
-    /// the same pages for both as on the console, and a draw takes the data from where the
-    /// game has it (Vulkan::GuestMemory, Vulkan::InPlaceData): Android on arm64. Read when
-    /// the emulated system and the renderer are set up.
-    LegacyVertexCopies = 524288,
     /// For measuring. Vulkan: counts how much of the vertex and index data of its draws
     /// the game writes anew from frame to frame, and how much of it before the host GPU has
     /// drawn with it, which is what a draw that takes it in place would get wrong
     /// (Vulkan::GuestDataWatch). A line in the log every ten seconds.
     MeasureVertexData = 1048576,
-    /// Vulkan: every readback of a small render target waits for the host GPU, as before,
-    /// also one the game reads every frame (VideoCore::RasterizerCache::ServeLateReadbacks).
-    LegacySmallReadbacks = 2097152,
     /// Vulkan, with multisampling: the fragment shader runs once a pixel, not once a
     /// sample. Read when a pipeline is built.
     NoSampleShading = 32768,
@@ -228,13 +110,6 @@ enum Experiment3 : std::uint32_t {
     /// second pass that is not like its counterpart in the first is described in the log
     /// (a dozen times).
     ExplainScenePasses = 2,
-    /// Vulkan: a blit between two surfaces is recorded when the game asks for it, as before,
-    /// also one that fills all of its destination (Vulkan::TextureRuntime::BlitTextures).
-    LegacyTransfers = 4,
-    /// Vulkan: the swapchain's images are upright and the compositor turns them, as before,
-    /// also where the display's panel lies turned (Vulkan::Swapchain::GetPreRotation). Read
-    /// when a swapchain is made.
-    LegacyDisplayRotation = 8,
     /// For seeing that the game does not wait for its storage: every write of the recompiled
     /// code that is kept (Core::JitCodeCache) is held for five seconds first, as a storage
     /// that stalls would.
@@ -324,10 +199,6 @@ enum Experiment3 : std::uint32_t {
     /// the copy of a page that came with the command; and a copy between two places of the
     /// game's memory (DMA) does not wait for the commands handed over before it.
     UnheldCommandRanges = 16777216,
-    /// As before: every page the game keeps writing that the decoder has read for a command
-    /// list is copied for every list at hand-over, and not only the ones the vertex and
-    /// index data of that list's draws lie on (Memory::MemorySystem::BeginWantedCopies).
-    LegacyPageCopies = 33554432,
     /// Vulkan, as before: a new image is not written when it is made. What a render pass that
     /// neither loads nor clears then draws into is whatever the image's memory held, the
     /// GPU's side data for it included (Vulkan::InitImages; with a Turnip that leaves an
@@ -346,19 +217,6 @@ enum Experiment3 : std::uint32_t {
     /// they executed. Changes how fast the emulated processor is, and the recompiled code is
     /// neither taken from nor put into the store on disk.
     CountGuestInstructions = 134217728,
-    /// A read on a page a cached surface lies on is announced to the rasterizer (and waits
-    /// for the decoding thread) whatever it touches, as before, and not only where it
-    /// touches what a surface covers (Memory::MemorySystem::Impl::ReadTouchesSurface).
-    LegacyReadAnnouncements = 268435456,
-    /// A load of a word from an address fixed in the code (a constant the compiler put next
-    /// to it: 4% of the guest instructions that run), in the running process's own code
-    /// memory, is the word itself in recompiled code
-    /// (Dynarmic::A32::UserConfig::fold_read_only_loads). This switch has such loads made
-    /// as loads again, as they were before 2026-11-23. Time in recompiled code over the same
-    /// scenes with and without the constants: Xenoblade 3.39-3.48 s against 3.49-3.57 s,
-    /// Luigi's Mansion 2 2.23 s against 2.29-2.36 s, Kid Icarus 1.17 s against 1.17-1.21 s.
-    /// Read when a game's recompiler is made: set before the game starts.
-    LegacyLiteralLoads = 536870912,
     /// Accesses of a block that go by the same value of a register at fixed distances (the
     /// fields of a structure, the slots of the stack) share the host address of that value
     /// and are one host instruction each (Dynarmic::A32::UserConfig::share_host_addresses):
@@ -380,60 +238,18 @@ enum Experiment3 : std::uint32_t {
 /// Yet more of them, read from the system property `debug.azahar.experiment4`: what is done to show
 /// the picture that was drawn.
 enum Experiment4 : std::uint32_t {
-    /// Vulkan: the screens are drawn into an image apart that is then copied into the one the
-    /// display shows, as before, and not straight into that one (Vulkan::PresentWindow). Read
-    /// when a window is made.
-    LegacyPresentCopy = 1,
-    /// Vulkan: every screen is drawn with blending, and over a frame that was cleared in all of
-    /// its area, as before, also one that covers what is below it
-    /// (Vulkan::RendererVulkan::DrawScreens).
-    LegacyScreenBlending = 2,
-    /// Vulkan: the GPU is sent what was recorded at the end of every command list, as before, and not
-    /// only where it is running out of work (Vulkan::RasterizerVulkan::SubmitPendingWork).
-    LegacyListSubmits = 8,
-    /// Vulkan: a draw that fills all of its area with one colour known from the registers is
-    /// drawn, as before, not done as a clear (RasterizerVulkan::Draw, ConstantDrawColour)
-    LegacyQuadClears = 4,
-    /// Vulkan: a render target that was given up is used for a new one only when the GPU is done
-    /// with all it was used for, as before (VideoCore::RasterizerCache::CreateSurface).
-    LegacySurfaceReuse = 16,
     /// Code is translated when it is asked for and no sooner (Core::AheadTranslation). Read, like
     /// the next one, when a game's recompiler is made: set before the game starts.
     NoAheadTranslation = 64,
-    /// All of a game's code goes the long way through the recompiler, as before ARM code was
-    /// translated straight into the host's, a group of basic blocks at a time
-    /// (Dynarmic::A32::UserConfig::translate_directly).
-    LegacyTranslation = 128,
-    /// Five bits: parts of that left out (UserConfig::direct_translation_without)
+    /// Five bits: parts of direct translation left out (UserConfig::direct_translation_without)
     TranslationWithout = 256 * 31,
     /// Vulkan: the combiners of fragment shaders work in full precision, as before
     /// (Pica::Shader::Generator::SPIRV::FragmentModule)
     FullPrecisionCombiners = 8192,
-    /// Vulkan, Android: also without an upscaler the screens are drawn at the display's size, as
-    /// before, not at the game's own (RendererVulkan::RenderToWindow)
-    LegacyFullSizeOutput = 16384,
-    /// Vulkan, Android: without filtering the screens are drawn at the display's size, as before,
-    /// not enlarged by a whole multiple with the display doing the rest
-    /// (RendererVulkan::RenderToWindow)
-    LegacyUnfilteredOutput = 32768,
     /// Measurement only, the picture is wrong: draws sample an empty texture in place of every
     /// ETC1 and ETC1A4 one, which shows what sampling those costs the GPU at most (what keeping
     /// them compressed could save) (RasterizerVulkan::SyncTextureUnits)
     SkipEtcTextures = 65536,
-    /// Vulkan: ETC1 textures are decoded into RGBA8 on the processor, as before, and not kept
-    /// in their blocks for the GPU to decode (Vulkan::Surface::keeps_etc_blocks). Read when the
-    /// renderer is made.
-    LegacyEtcTextures = 131072,
-    /// The decoder thread: a page that commands still to be decoded write is waited for
-    /// whatever the game touches of it, as before, and not only where the emulated GPU writes
-    /// it or a surface covers it (Memory::MemorySystem::Impl::BesideGpuWritten)
-    LegacyGpuWrittenPages = 262144,
-    /// Every command list is drawn as it comes, as before, also one sent again unchanged whose
-    /// result could be put back (Pica::PicaCore::ProcessCmdList)
-    LegacyListRepeat = 524288,
-    /// Lighting tables that hold 0 or 1 in every entry are looked up as before, not put in the
-    /// shader as that value (Pica::Shader::LightConfig::FoldFlatTables)
-    LegacyFlatTables = 1048576,
     /// Checking aid: every fourth list found unchanged is drawn after all, and what it draws is
     /// compared with what would have been put back (differences in the log)
     VerifyListRepeat = 2097152,
@@ -452,16 +268,7 @@ enum Experiment4 : std::uint32_t {
     /// out where there is a depth buffer: how often a pixel is shaded by them alone, the part of
     /// the overdraw that drawing depth first could save (pictures wrong)
     OnlyOpaqueDraws = 33554432,
-    /// Fragment shaders work out every light at every pixel, as before, also one that adds
-    /// nothing there (its attenuation is zero, or it faces away)
-    /// (Pica::Shader::Generator::SPIRV::FragmentModule::WriteLighting)
-    LegacyLightOrder = 67108864,
-    /// Vulkan, frames drawn into the display's images: where none is at hand the thread that
-    /// decodes the game's commands waits for one, as before, in place of the render thread
-    /// (Vulkan::PresentWindow::GetRenderFrame)
-    LegacyImageWait = 134217728,
-    /// Checking aid for the above: every frame gets its image on the render thread, also when
-    /// one is at hand
+    /// Checking aid: every frame gets its image on the render thread, also when one is at hand
     AlwaysLateImage = 268435456,
     /// Vulkan: the draws of a render pass are recorded as they come, none of them first for its
     /// depth alone, whatever else is asked for (Vulkan::RasterizerVulkan::DepthFirst)
@@ -502,18 +309,10 @@ enum Experiment5 : std::uint32_t {
     /// NOT done unless this is set (or AlwaysDepthFirst): see the note on the driver's hang at
     /// Vulkan::RasterizerVulkan::DepthFirst.
     DepthFirstByTurns = 256,
-    /// A render pass that another follows directly ends with that one's images in its barrier
-    /// (and that one, if it is a single draw, with none), as it was: see
-    /// Vulkan::RenderManager::BeginRendering.
-    LegacyPassBarrier = 512,
     /// Checking aid: a watched write (`debug.azahar.watch`) stops the program at the end of the
-    /// block of its store, not wherever the recompiler next looks: blocks are not linked. With
-    /// the legacy translator (experiment4 128). Read when a game's recompiler is made.
+    /// block of its store, not wherever the recompiler next looks: blocks are not linked. Read
+    /// when a game's recompiler is made.
     PreciseMemoryHalts = 1024,
-    /// A draw that only clears depth and stencil (and colour) in all of its area, the quad a
-    /// game begins a scene with, is drawn, as it was, not done as the clears its render pass
-    /// begins with: see Vulkan::RasterizerVulkan::DrawAsDepthClear.
-    LegacyDepthQuadClears = 2048,
     /// Vulkan: the depth and stencil a command list left, put back when the list comes again
     /// unchanged, are copied into the target at once, as they were, not when something is about
     /// to read them: see Vulkan::TextureRuntime::CopyWhenUsed.
@@ -521,34 +320,10 @@ enum Experiment5 : std::uint32_t {
     /// Android: the emulated program's code is not run natively (Core::ARM_Native) even where the
     /// setting asks for it and the host can: the JIT runs it, as before. Read when a game starts.
     NoNativeExecution = 8192,
-    /// The first and the last cell of what a surface covers, and of what the emulated GPU
-    /// writes, count whole, as before, not by the byte: what the game keeps beside an image in
-    /// the same 64 bytes is the rasterizer's business again
-    /// (Memory::MemorySystem::Impl::EdgeSlot)
-    LegacyWholeCells = 16384,
-    /// Android: the shader and pipeline builds that nothing waits for run on any core at
-    /// ordinary priority while a game runs, as before, not on the slowest cores below everything
-    /// else (Vulkan::SetBackgroundBuildsThrottled). Read at the start of each build.
-    LegacyBuildPlacement = 32768,
     /// Vulkan: the source of a vertex shader new to the session is written on the thread that
     /// draws, as before, not by a worker with the draw left out meanwhile
     /// (Vulkan::ShaderDiskCache::UseProgrammableVertexShader)
     VertexSourcesWhileDrawing = 65536,
-    /// Vulkan: every render pass stores its depth and stencil, as before, also where the passes
-    /// before it in the same place left theirs unread (Vulkan::RenderManager::DepthUse)
-    LegacyDepthStores = 131072,
-    /// Vulkan: a draw that reads its own target at the pixel it writes moves the target to its
-    /// second image, as before, and does not read the pixel from the pass it is drawn in
-    /// (Vulkan::RasterizerVulkan::SyncTextureUnits)
-    LegacyOwnPixelSwaps = 262144,
-    /// Vulkan: a render pass ends where the game turns to another target, as before, also where
-    /// it comes back to it with nothing in between that has to do with it
-    /// (Vulkan::RenderManager::SuspendedPass)
-    LegacyPassOrder = 524288,
-    /// Vulkan: a screen is shown from the copy its display transfer makes, as before, not from
-    /// the image the transfer reads (Vulkan::Surface::HandOver,
-    /// Vulkan::TextureRuntime::ShownThroughBlit)
-    LegacyDisplayCopies = 1048576,
     /// Vulkan, checking aid: every draw the stand-in fragment shader knows is drawn with it,
     /// whether its own pipeline is there or not (Vulkan::StandIn): to compare the pictures of
     /// the two and to see what the stand-in costs
@@ -567,64 +342,18 @@ enum Experiment5 : std::uint32_t {
     /// where the stand-in fragment shader could draw it with its vertices shaded on the CPU
     /// (Vulkan::RasterizerVulkan::StandInOnCpu)
     StandInNoCpuVertices = 33554432,
-    /// Vulkan, measuring aid: the images of surfaces get their memory from the allocator, which
-    /// asks the driver for a block on the thread that makes the image that no longer fits, not
-    /// from blocks asked for ahead (Vulkan::ImageMemory). Read when a game starts.
-    LegacyImageMemory = 67108864,
-    /// A display transfer that halves a picture takes one pixel of those it merges, as before,
-    /// and the next mipmap level of a texture made by one has all the detail its host pixels
-    /// can hold (VideoCore::RasterizerCache::AccelerateDisplayTransfer). Looked at with every
-    /// transfer.
-    LegacyTransferSampling = 134217728,
     /// Vulkan, comparing aid: a screen shown smaller than its image is drawn with one filtered
     /// sample a pixel, as with the setting for supersampling off
     /// (Vulkan::RendererVulkan::Supersamples). Looked at with every frame.
     NoSupersampling = 268435456,
-    /// A use at full size of memory that holds a shrunk target counts against that target
-    /// whatever the width of the rows it is read with, as before
-    /// (VideoCore::RasterizerCache::NoteFullSizeUse). Looked at with every such use.
-    LegacyFullSizeUse = 536870912,
-    /// A texture copy that leaves gaps between the lines it writes replaces nothing of what was
-    /// there for the look at which work is seen, not even what an earlier copy wrote into the
-    /// very same lines, as before (VideoCore::FrameLiveness::GoBack). Looked at with every
-    /// frame; what was left out since is drawn again within the frame.
-    LegacyGappedCopies = 1073741824,
-    /// A mesh drawn with the depth test at always that covers its viewport (a backdrop) is not
-    /// taken to make what its depth buffer held needless, as before: the depth is brought up
-    /// to date first, read back from the GPU where another surface has the newest bytes
-    /// (Vulkan::RasterizerVulkan::WantsDepthResets). Looked at with every draw.
-    LegacyBackdropDepth = 2147483648,
 };
 
 /// Bits of `debug.azahar.experiment6`, as those of experiment5
 enum Experiment6 : std::uint32_t {
-    /// A target of which the colour buffer was used with more rows of late and the depth
-    /// buffer never (or the other way round) is made with the rows of the target for both, as
-    /// before: the colour buffer then has an image for each shape, copied to each other
-    /// (VideoCore::RasterizerCache::GetFramebufferSurfaces). Looked at with every look-up.
-    LegacyOneSidedShape = 1,
-    /// For the look at which work is seen, a display transfer into a place on display counts
-    /// as shown whole and reads all of its source, and a draw of a few vertices as writing
-    /// all the rows of its viewport, as before: a game that keeps both eyes in one buffer and
-    /// sends them to the screen's memory with one transfer then has all of both drawn
-    /// (VideoCore::FrameLiveness). Looked at with every transfer and draw; what was learned
-    /// of the work before is learned anew within a second.
-    LegacyWholeTransfers = 2,
     /// The look at which work is seen writes to the log, once each time this is set, what the
     /// last frame was made of: each kind of work once, whether it is needed, for which rows,
     /// and the step that reads what it makes (VideoCore::FrameLiveness::Explain).
     ExplainUnseenWork = 4,
-    /// For the look at which work is seen, a draw whose texture coordinates run past the
-    /// texture's edge by more than a row reads all of that texture, whichever of its rows are
-    /// needed, as before: a blur that takes rows a row and a half up and down from each one
-    /// then makes all of its source needed, both eyes' parts of a buffer that holds both
-    /// (VideoCore::FrameLiveness). Looked at with every draw.
-    LegacyRowsInsideTexture = 8,
-    /// A transfer that halves a picture into a small buffer that a filter steps through by its
-    /// texels gives it the source's detail, as before: at a resolution scale a blur with taps a
-    /// texel apart then shows copies of what is bright beside it, not a glow
-    /// (VideoCore::RasterizerCache::AccelerateDisplayTransfer). Looked at with every transfer.
-    LegacySteppedBufferDetail = 16,
     /// The recompiled code is given the timer's ticks left in a slice as its own to count, as
     /// before, also where the two differ (a title at the New 3DS's clock, a CPU clock setting
     /// other than 100%): at three times the clock each run then uses a third of its slice
@@ -641,23 +370,6 @@ enum Experiment6 : std::uint32_t {
     PendingByTurnsSmallOnly = 128,
     PendingByTurnsLargeOnly = 256,
     PendingByTurnsUpTo24 = 512,
-    /// A draw that is put together and then not drawn (its vertices go to be shaded on the CPU
-    /// and come back as another draw, or it is left out while its pipeline is built) counts as
-    /// having written its target all the same, as before: every other surface in the memory of
-    /// its viewport is then no longer valid, the smaller pictures a game keeps beside each other
-    /// in one buffer among them (RasterizerVulkan::Draw). Looked at with every such draw.
-    LegacyUndrawnTargetWrites = 1024,
-    /// A draw that waits for its vertex stage has its vertices shaded on the CPU only where
-    /// the stand-in fragment shader is in use and knows the draw, as before: elsewhere (a GPU
-    /// that cannot shade coarsely) it is left out until its pipeline is built, although its
-    /// own fragment shader could draw the triangles (RasterizerVulkan::StandInOnCpu). Looked
-    /// at with every such draw.
-    LegacyCoverWithStandInOnly = 2048,
-    /// Work nobody sees: a draw that cannot be left out (its vertices were given one at a
-    /// time and are with the rasterizer already) counts as on display, as before, and with it
-    /// everything it reads, whatever becomes of what it writes
-    /// (VideoCore::FrameLiveness::ShouldAllowDraw). Looked at with every such draw.
-    LegacyForcedDrawsShown = 4096,
     /// Vulkan, a checking aid: every render pass is written to the log as it begins and ends
     /// (its framebuffer, the images it draws to, whether it clears or loads them), and with it
     /// every clear that is held back for a pass or carried out on its own, every image a surface
@@ -672,11 +384,6 @@ enum Experiment6 : std::uint32_t {
     /// scene is drawn (Vulkan::RenderManager::BeginRendering).
     MarkColourBeforePassClear = 65536,
     MarkDepthBeforePassClear = 131072,
-    /// Vulkan: on a GPU whose tiled passes can lose the clear they begin with, a pass's clears
-    /// are not carried out a first time as commands of their own before it, as before
-    /// (Vulkan::Instance::LosesTileClears, Vulkan::RenderManager::BeginRendering). Looked at
-    /// with every pass that begins with clears: for comparing the two in one session.
-    LegacyTileClears = 524288,
 };
 
 /// A hold-up of the emulation asked for through `debug.azahar.stall`, as

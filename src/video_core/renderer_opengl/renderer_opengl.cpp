@@ -116,10 +116,10 @@ void RendererOpenGL::SwapBuffers() {
     }
 
 #ifdef ANDROID
-    // The secondary window always exists on Android. Without a second screen it sits on a
-    // hidden display, where drawing every frame would be wasted work.
+    // On Android, if secondary_window is defined at all,
+    // it means we have a second display
     if (secondary_window) {
-        if (present_to_screen && secondary_window->IsVisible()) {
+        if (present_to_screen) {
             const auto& secondary_layout = secondary_window->GetFramebufferLayout();
             RenderToMailbox(secondary_layout, secondary_window->mailbox, false);
         }
@@ -583,7 +583,7 @@ void RendererOpenGL::DrawSingleScreen(const ScreenInfo& screen_info, float x, fl
         break;
     }
 
-    const float scale_factor = GetResolutionScaleFactor().Factor();
+    const u32 scale_factor = GetResolutionScaleFactor();
     const GLuint sampler = samplers[Settings::values.filter_mode.GetValue()].handle;
     glUniform4f(uniform_i_resolution, static_cast<float>(screen_info.texture.width * scale_factor),
                 static_cast<float>(screen_info.texture.height * scale_factor),
@@ -653,7 +653,7 @@ void RendererOpenGL::DrawSingleScreenStereo(const ScreenInfo& screen_info_l,
         break;
     }
 
-    const float scale_factor = GetResolutionScaleFactor().Factor();
+    const u32 scale_factor = GetResolutionScaleFactor();
     const GLuint sampler = samplers[Settings::values.filter_mode.GetValue()].handle;
     glUniform4f(uniform_i_resolution,
                 static_cast<float>(screen_info_l.texture.width * scale_factor),

@@ -1375,6 +1375,7 @@ bool BundleCIAHandler::RegisterBundle(const std::string& filename) {
             if (!sub_file->IsGood()) {
                 LOG_ERROR(Service_AM, "Failed to open sub file {}", f.name);
                 cia_containers.clear();
+                deleted_contents.clear();
                 return false;
             }
             if (FileUtil::Z3DSReadIOFile::GetUnderlyingFileMagic(sub_file.get()) != std::nullopt) {
@@ -1386,12 +1387,14 @@ bool BundleCIAHandler::RegisterBundle(const std::string& filename) {
                 LOG_ERROR(Service_AM, "Failed to parse bundled cia file {}: (error {})", f.name,
                           res);
                 cia_containers.clear();
+                deleted_contents.clear();
                 return false;
             }
             if (cia_containers.back().GetTitleMetadata().HasEncryptedContent(
                     cia_containers.back().GetHeader())) {
                 LOG_ERROR(Service_AM, "Bundle contains encrypted cia file {}", f.name);
                 cia_containers.clear();
+                deleted_contents.clear();
                 return false;
             }
         }
@@ -1421,6 +1424,9 @@ bool BundleCIAHandler::HasTitle(u64 title_id, FS::MediaType mediatype, u64 conte
 }
 
 bool BundleCIAHandler::HasContent(u64 title_id, FS::MediaType mediatype, u64 content_index) {
+    if (deleted_contents.contains({title_id, mediatype, content_index})) {
+        return false;
+    }
     for (auto& c : cia_containers) {
         if (c.GetTitleMetadata().GetTitleID() == title_id &&
             Service::AM::GetTitleMediaType(title_id) == mediatype) {
@@ -1428,6 +1434,14 @@ bool BundleCIAHandler::HasContent(u64 title_id, FS::MediaType mediatype, u64 con
         }
     }
     return false;
+}
+
+bool BundleCIAHandler::DeleteContent(u64 title_id, FS::MediaType mediatype, u64 content_index) {
+    if (!HasContent(title_id, mediatype, content_index)) {
+        return false;
+    }
+    deleted_contents.emplace(title_id, mediatype, content_index);
+    return true;
 }
 
 const FileSys::Ticket* BundleCIAHandler::GetTicket(u64 title_id) const {
@@ -1456,6 +1470,9 @@ const FileSys::TitleMetadata* BundleCIAHandler::GetTitleMetadata(u64 title_id,
 std::unique_ptr<FileUtil::IOFileBase> BundleCIAHandler::OpenContentFile(u64 title_id,
                                                                         FS::MediaType mediatype,
                                                                         u64 content_index) const {
+    if (deleted_contents.contains({title_id, mediatype, content_index})) {
+        return std::make_unique<FileUtil::NullIOFile>();
+    }
     for (const auto& c : cia_containers) {
         if (c.GetTitleMetadata().GetTitleID() == title_id &&
             Service::AM::GetTitleMediaType(title_id) == mediatype &&
@@ -2458,16 +2475,134 @@ void Module::Interface::ListDLCContentInfos(Kernel::HLERequestContext& ctx) {
 
 void Module::Interface::DeleteContents(Kernel::HLERequestContext& ctx) {
     IPC::RequestParser rp(ctx);
-    u8 media_type = rp.Pop<u8>();
-    u64 title_id = rp.Pop<u64>();
-    u32 content_count = rp.Pop<u32>();
-    auto& content_ids_in = rp.PopMappedBuffer();
+    const auto media_type = static_cast<FS::MediaType>(rp.Pop<u8>());
+    const u64 title_id = rp.Pop<u64>();
+    const u32 content_count = rp.Pop<u32>();
+    auto& content_indices_in = rp.PopMappedBuffer();
+
+    LOG_INFO(Service_AM, "called, media_type={}, title_id=0x{:016x}, content_count={}", media_type,
+             title_id, content_count);
 
     IPC::RequestBuilder rb = rp.MakeBuilder(1, 2);
+
+    if (!IsInstallableMediaType(media_type)) {
+        rb.Push(ResultInvalidMediaType);
+        rb.PushMappedBuffer(content_indices_in);
+        return;
+    }
+
+    const u32 tid_high = static_cast<u32>(title_id >> 32);
+    if (tid_high != TID_HIGH_DLC) {
+        rb.Push(Result(ErrCodes::InvalidTID, ErrorModule::AM, ErrorSummary::InvalidArgument,
+                       ErrorLevel::Usage));
+        rb.PushMappedBuffer(content_indices_in);
+        return;
+    }
+
+    const std::size_t max_entries = content_indices_in.GetSize() / sizeof(u16_le);
+    if (content_count > max_entries) {
+        LOG_ERROR(Service_AM, "content_count={} exceeds buffer capacity={}", content_count,
+                  max_entries);
+        rb.Push(Result(ErrorDescription::InvalidSize, ErrorModule::AM,
+                       ErrorSummary::InvalidArgument, ErrorLevel::Usage));
+        rb.PushMappedBuffer(content_indices_in);
+        return;
+    }
+
+    std::vector<u16_le> content_indices(content_count);
+    if (content_count > 0) {
+        content_indices_in.Read(content_indices.data(), 0, content_count * sizeof(u16_le));
+    }
+
+    FileSys::TitleMetadata tmd = GetTitleMetadata(media_type, title_id);
+    if (tmd.LoadResult() != Loader::ResultStatus::Success) {
+        LOG_WARNING(Service_AM, "Title metadata not found for media_type={}, title_id=0x{:016x}",
+                    media_type, title_id);
+        rb.Push(Result(ErrorDescription::NotFound, ErrorModule::AM, ErrorSummary::InvalidState,
+                       ErrorLevel::Permanent));
+        rb.PushMappedBuffer(content_indices_in);
+        return;
+    }
+
+    std::string content_dir = GetTitlePath(media_type, title_id) + "content/";
+    if (tmd.GetContentCount() > 1 &&
+        (tmd.GetContentTypeByIndex(1) & FileSys::TMDContentTypeFlag::Optional)) {
+        content_dir += "00000000/";
+    }
+
+    std::scoped_lock lock(am->am_lists_mutex);
+    auto& bundle_handler = am->GetBundleCIAHandler();
+    const bool in_bundle = bundle_handler->HasTitle(title_id, media_type);
+    const std::size_t tmd_content_count = tmd.GetContentCount();
+
+    Result result = ResultSuccess;
+    for (const u16_le raw_index : content_indices) {
+        const u16 index = raw_index;
+        if (index >= tmd_content_count) {
+            LOG_WARNING(Service_AM,
+                        "Requested deletion of out-of-range content index {:04x} for title "
+                        "0x{:016x} (count={})",
+                        index, title_id, tmd_content_count);
+            continue;
+        }
+
+        const u32 content_id = tmd.GetContentIDByIndex(index);
+        const std::string path = fmt::format("{}{:08x}.app", content_dir, content_id);
+        if (FileUtil::Exists(path)) {
+            if (!FileUtil::Delete(path)) {
+                LOG_ERROR(Service_AM, "Failed to delete DLC content file {}", path);
+                result = Result(ErrorDescription::NotFound, ErrorModule::AM,
+                                ErrorSummary::InvalidState, ErrorLevel::Permanent);
+            } else {
+                LOG_INFO(Service_AM, "Deleted DLC content index {:04x} ({})", index, path);
+            }
+        }
+
+        if (in_bundle) {
+            bundle_handler->DeleteContent(title_id, media_type, index);
+        }
+
+        auto range = am->import_content_contexts.equal_range(title_id);
+        for (auto it = range.first; it != range.second;) {
+            if (it->second.index == index) {
+                it = am->import_content_contexts.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    rb.Push(result);
+    rb.PushMappedBuffer(content_indices_in);
+}
+
+void Module::Interface::IsDataTitleInUse(Kernel::HLERequestContext& ctx) {
+    IPC::RequestParser rp(ctx);
+    const auto media_type = static_cast<FS::MediaType>(rp.Pop<u8>());
+    const u64 title_id = rp.Pop<u64>();
+
+    LOG_DEBUG(Service_AM, "media_type={}, title_id=0x{:016x}", media_type, title_id);
+
+    IPC::RequestBuilder rb = rp.MakeBuilder(2, 0);
+
+    if (!IsInstallableMediaType(media_type)) {
+        rb.Push(ResultInvalidMediaType);
+        rb.Push<bool>(false);
+        return;
+    }
+
+    const u32 tid_high = static_cast<u32>(title_id >> 32);
+    if (tid_high != TID_HIGH_DLC && tid_high != 0x0004000D) {
+        rb.Push(Result(ErrCodes::InvalidTID, ErrorModule::AM, ErrorSummary::InvalidArgument,
+                       ErrorLevel::Usage));
+        rb.Push<bool>(false);
+        return;
+    }
+
+    std::scoped_lock lock(am->am_lists_mutex);
+    const bool in_use = am->IsTitleImportPending(title_id);
     rb.Push(ResultSuccess);
-    rb.PushMappedBuffer(content_ids_in);
-    LOG_WARNING(Service_AM, "(STUBBED) media_type={}, title_id=0x{:016x}, content_count={}",
-                media_type, title_id, content_count);
+    rb.Push<bool>(in_use);
 }
 
 void Module::Interface::GetProgramList(Kernel::HLERequestContext& ctx) {

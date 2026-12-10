@@ -43,6 +43,14 @@ public:
     void LoadComponent(std::span<const u8> buffer) override;
     void UnloadComponent() override;
 
+    /// Silences audio mixing and detaches timing/service callbacks before reusing DspHle across a
+    /// save-state load (avoids tearing down and reopening the host Cubeb audio stream).
+    void PrepareForStateLoad();
+    /// Re-registers the DSP audio tick callback after Core::Timing has been reset.
+    void RebindTiming();
+    /// Re-enables audio mixing after both DspHle and MemorySystem state have been restored.
+    void FinishStateLoad();
+
 protected:
     bool ProduceFrameAhead() override;
 

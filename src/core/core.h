@@ -364,6 +364,10 @@ public:
         }
     }
 
+    [[nodiscard]] ResultStatus GetStatus() const {
+        return status;
+    }
+
     [[nodiscard]] const std::string& GetStatusDetails() const {
         return status_details;
     }

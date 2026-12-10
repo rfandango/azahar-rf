@@ -23,6 +23,8 @@ struct MemoryFillConfig;
 
 namespace VideoCore {
 
+class FrameLiveness;
+
 enum class LoadCallbackStage {
     Prepare,
     Preload,
@@ -35,14 +37,27 @@ using DiskResourceLoadCallback =
 
 /// Where the texels lie that a draw can take from each of its texture units: a box in texels of
 /// the unit's texture as the game sized it, x along its width and y along its rows. Known only
-/// for a draw whose texture coordinates all lie within the texture. See
-/// RasterizerInterface::NoteDrawTexelBounds.
+/// for a draw whose texture coordinates all lie within the texture.
 struct DrawTexelBounds {
     std::array<bool, 3> known{};
     std::array<float, 3> x0{};
     std::array<float, 3> y0{};
     std::array<float, 3> x1{};
     std::array<float, 3> y1{};
+};
+
+/// Immutable per-draw heuristic hints computed on the stack by PicaCore::DrawArrays and passed
+/// directly into AccelerateDrawBatch / DrawTriangles (zero per-draw virtual setter overhead,
+/// impossible to leak stale hints across draws).
+struct DrawHints {
+    bool overwrites_color{};
+    bool overwrites_depth{};
+    bool resets_depth{};
+    u32 own_pixel_units{};
+    u32 texel_step_units{};
+    std::optional<std::array<u8, 4>> vertex_colour;
+    std::optional<float> vertex_depth;
+    const DrawTexelBounds* texel_bounds{};
 };
 
 class RasterizerInterface {
@@ -56,11 +71,22 @@ public:
     /// Draw the current batch of triangles
     virtual void DrawTriangles() = 0;
 
+    /// Draw the current batch of triangles with immutable per-draw hints
+    virtual void DrawTriangles([[maybe_unused]] const DrawHints& hints) {
+        DrawTriangles();
+    }
+
     /// Notify rasterizer that all caches should be flushed to 3DS memory
     virtual void FlushAll() = 0;
 
     /// Notify rasterizer that any caches of the specified region should be flushed to 3DS memory
     virtual void FlushRegion(PAddr addr, u32 size) = 0;
+
+    /// For checking (VideoCore::RuleVerify): the same, without it counting as the game reading
+    /// the region, which a rasterizer may keep books of
+    virtual void WriteBackForCheck(PAddr addr, u32 size) {
+        FlushRegion(addr, size);
+    }
 
     /// Notify rasterizer that any caches of the specified region should be invalidated
     virtual void InvalidateRegion(PAddr addr, u32 size) = 0;
@@ -71,6 +97,13 @@ public:
 
     /// Removes as much state as possible from the rasterizer in preparation for a save/load state
     virtual void ClearAll(bool flush) = 0;
+
+    /// Resets learned renderer heuristics (depth-first trials, target-use history, draw sites)
+    /// when loading state, switching titles, or recreating the renderer (Phase 2 A-2).
+    virtual void ResetHeuristics() {}
+
+    /// Binds the active FrameLiveness instance so FlushRegion reports guest reads without globals.
+    virtual void SetFrameLiveness(FrameLiveness*) {}
 
     /// Hands what has been drawn so far to the host GPU, for it to start on, where the
     /// rasterizer would otherwise keep it until the frame is composed
@@ -96,55 +129,20 @@ public:
         return false;
     }
 
-    /// Says what the draw that comes next overwrites: every pixel of the colour buffer in the
-    /// area it is confined to, every pixel of depth and stencil there. A renderer that would
-    /// fetch what the area held before it draws need not. Said again, with false, after it.
-    /// depth_reset: every pixel of its viewport gets a new depth from the draw, by the pixel's
-    /// middle only (a backdrop, a mesh drawn with the depth test at always), and what is left
-    /// of the depth buffer there is of no use: the stencil is renewed with it, or the game
-    /// tests no stencil. Worked out only for a renderer that says it has a use for it.
-    virtual void NoteDrawOverwrites([[maybe_unused]] bool color, [[maybe_unused]] bool depth,
-                                    [[maybe_unused]] bool depth_reset = false) {}
+    /// Attempt to draw using hardware shaders with immutable per-draw hints
+    virtual bool AccelerateDrawBatch(bool is_indexed, [[maybe_unused]] const DrawHints& hints) {
+        return AccelerateDrawBatch(is_indexed);
+    }
 
     /// Whether to be told of draws that give every pixel of their viewport a new depth
-    /// (NoteDrawOverwrites, depth_reset): finding that out shades a mesh's vertices on the
-    /// CPU. stencil_too: the draw renews the stencil of every pixel as well; one that leaves
-    /// it counts only while the game tests no stencil.
+    /// (DrawHints::resets_depth): finding that out shades a mesh's vertices on the CPU.
     virtual bool WantsDepthResets([[maybe_unused]] bool stencil_too) const {
         return false;
     }
 
-    /// The colour every vertex of the draw that comes next puts out, where it is the same for
-    /// all of them and close to a byte (as the fragment shader rounds it), else none. Told only
-    /// with a draw that overwrites all of its area. Said again, with none, after it.
-    virtual void NoteDrawVertexColour(
-        [[maybe_unused]] const std::optional<std::array<u8, 4>>& colour) {}
-
-    /// The depth every vertex of the draw that comes next ends up with through the depth map,
-    /// where it is the same for all of them and exactly 0 or 1 (which a clear writes as the draw
-    /// would in every depth format), else none. Told only with a draw that overwrites depth in
-    /// all of its area. Said again, with none, after it.
-    virtual void NoteDrawVertexDepth([[maybe_unused]] const std::optional<float>& depth) {}
-
-    /// A bit for each texture unit of the draw that comes next whose texture is the colour
-    /// buffer the draw goes into, as a 2D image of its size, with coordinates that take at every
-    /// pixel the texel that pixel is: a filter over the picture done in place. A renderer can
-    /// then read the pixel from the framebuffer where it would have to keep a second image of
-    /// the target to sample. None if any unit takes that buffer otherwise. Said again, with
-    /// none, after the draw.
-    virtual void NoteDrawReadsOwnPixel([[maybe_unused]] u32 units) {}
-
-    /// The texture units of the draw that comes next that take one texture between them at
-    /// places about a texel apart, along one way: the taps of a filter that steps through a
-    /// picture by its texels (a blur over a small picture of the scene). Such a filter counts
-    /// on a picture with as many pixels as the game gave the texture. Told once for the draw;
-    /// nothing is said after it.
-    virtual void NoteDrawStepsByTexels([[maybe_unused]] u32 units) {}
-
     /// The guest memory, from the first address up to the second, of a render target that the
     /// renderer does not have in one piece: parts of it are still to be fetched from elsewhere,
-    /// which a draw that samples the target makes it do. Both zero if there is none. A draw
-    /// that samples such memory is worth telling about with NoteDrawTexelBounds.
+    /// which a draw that samples the target makes it do. Both zero if there is none.
     virtual std::pair<PAddr, PAddr> MemoryWithPartsLeftBehind() const {
         return {0, 0};
     }
@@ -154,11 +152,6 @@ public:
     virtual bool HoldsNewer([[maybe_unused]] PAddr addr, [[maybe_unused]] u32 size) const {
         return false;
     }
-
-    /// Where the texels lie that the draw that comes next can take from its texture units, so
-    /// that a renderer fetches only what the draw can reach of such a target. Said again, with
-    /// none, after the draw.
-    virtual void NoteDrawTexelBounds([[maybe_unused]] const DrawTexelBounds* bounds) {}
 
     /// A draw that AccelerateDrawBatch took and did not draw, because what it is drawn with was
     /// still being built in the background: why (1 its pipeline, 2 its vertex shader's source),

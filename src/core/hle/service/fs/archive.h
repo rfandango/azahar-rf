@@ -98,7 +98,7 @@ using FileSys::ArchiveFactory;
 
 class ArchiveManager {
 public:
-    explicit ArchiveManager(Core::System& system);
+    explicit ArchiveManager(Core::System& system, bool register_types = true);
 
     /**
      * Opens an archive

@@ -2533,8 +2533,6 @@ HTTP_C::HTTP_C() : ServiceFramework("http:C", 32) {
         // clang-format on
     };
     RegisterHandlers(functions);
-
-    DecryptClCertA();
 }
 
 HTTP_C::~HTTP_C() {
@@ -2550,6 +2548,8 @@ std::shared_ptr<HTTP_C> GetService(Core::System& system) {
 
 void InstallInterfaces(Core::System& system) {
     auto& service_manager = system.ServiceManager();
-    std::make_shared<HTTP_C>()->InstallAsService(service_manager);
+    auto http_c = std::make_shared<HTTP_C>();
+    http_c->DecryptClCertA();
+    http_c->InstallAsService(service_manager);
 }
 } // namespace Service::HTTP

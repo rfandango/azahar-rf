@@ -21,6 +21,7 @@
 #include "video_core/shader/generator/glsl_shader_gen.h"
 #include "video_core/shader/generator/shader_gen.h"
 #include "video_core/shader/generator/spv_fs_shader_gen.h"
+#include "video_core/shader/generator/spv_vs_shader_gen.h"
 
 #define MALFORMED_DISK_CACHE                                                                       \
     do {                                                                                           \
@@ -110,7 +111,7 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVer
         config_hash = Common::HashCombine(config_hash, u64{variant});
     }
 
-    if (in_background &&
+    if (in_background && !parent.profile.vk_use_spirv_generator &&
         (Common::TraceMarkers::Experiments5() & Common::TraceMarkers::VertexSourcesWhileDrawing) ==
             0) {
         if (const auto known = programmable_vertex_map.find(config_hash);
@@ -156,17 +157,35 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVer
         program_copy->UpdateProgramCode(setup.GetProgramCode(), setup.GetBiggestProgramSize());
         program_copy->UpdateSwizzleData(setup.GetSwizzleData(), setup.GetBiggestSwizzleSize());
         const ExtraVSConfig extra_config = parent.CalcExtraConfig(config);
+        const bool use_spirv = parent.profile.vk_use_spirv_generator;
         const vk::Device device = parent.instance.GetDevice();
         parent.shader_workers.QueueWork([this, generation = std::move(generation),
                                          program_copy = std::move(program_copy), config,
-                                         extra_config, config_hash, variant, device,
+                                         extra_config, config_hash, variant, use_spirv, device,
                                          queued = ShaderTiming::Clock::now()] {
             PlaceBuildWorker(true);
             CITRA_HITCH_SCOPE(ShaderCompile);
             Common::HashableString program;
-            {
+            std::vector<u32> direct_spirv;
+            u64 spirv_id{};
+            [[maybe_unused]] const auto generate_start = ShaderTiming::Clock::now();
+            if (use_spirv) {
                 CITRA_TRACE_SCOPE("Vulkan::GenerateVS");
-                [[maybe_unused]] const auto generate_start = ShaderTiming::Clock::now();
+                direct_spirv = SPIRV::GenerateVertexShader(*program_copy, config, extra_config);
+                if (direct_spirv.empty()) {
+                    LOG_ERROR(Render_Vulkan, "Failed to retrieve programmable vertex shader");
+                    generation->state.store(VertexGeneration::Failed, std::memory_order_release);
+                    return;
+                }
+                spirv_id = Common::ComputeHash64(direct_spirv.data(),
+                                                 direct_spirv.size() * sizeof(u32));
+                LOG_SHADER_TIMING("VS generated as SPIR-V: {:.2f} ms by a worker on core {}, {} "
+                                  "words, queued {:.1f} ms before",
+                                  ShaderTiming::MsSince(generate_start),
+                                  ShaderTiming::CurrentCore(), direct_spirv.size(),
+                                  ShaderTiming::MsBetween(queued, generate_start));
+            } else {
+                CITRA_TRACE_SCOPE("Vulkan::GenerateVS");
                 program = Common::HashableString(
                     GLSL::GenerateVertexShader(*program_copy, config, extra_config));
                 LOG_SHADER_TIMING("VS generated: {:.2f} ms by a worker on core {}, {} characters, "
@@ -174,13 +193,13 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVer
                                   ShaderTiming::MsSince(generate_start),
                                   ShaderTiming::CurrentCore(), std::string_view{program}.size(),
                                   ShaderTiming::MsBetween(queued, generate_start));
+                if (program.empty()) {
+                    LOG_ERROR(Render_Vulkan, "Failed to retrieve programmable vertex shader");
+                    generation->state.store(VertexGeneration::Failed, std::memory_order_release);
+                    return;
+                }
+                spirv_id = program.Hash();
             }
-            if (program.empty()) {
-                LOG_ERROR(Render_Vulkan, "Failed to retrieve programmable vertex shader");
-                generation->state.store(VertexGeneration::Failed, std::memory_order_release);
-                return;
-            }
-            u64 spirv_id = program.Hash();
             if (variant != 0) {
                 spirv_id = Common::HashCombine(spirv_id, u64{variant});
             }
@@ -210,13 +229,16 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVer
             CITRA_TRACE_SCOPE("Vulkan::CompileVS");
             CITRA_TRACE_COUNT(ShaderCompiles);
             [[maybe_unused]] const auto compile_start = ShaderTiming::Clock::now();
-            auto spirv = CompileGLSL(program, vk::ShaderStageFlagBits::eVertex);
+            auto spirv = use_spirv ? std::move(direct_spirv)
+                                   : CompileGLSL(program, vk::ShaderStageFlagBits::eVertex);
             [[maybe_unused]] const auto module_start = ShaderTiming::Clock::now();
 #ifdef CITRA_ENABLE_TRACE_MARKERS
             if (variant & Common::TraceMarkers::DumpShaders) {
-                const std::string_view source{program};
-                VideoCore::FrameStateDump::SaveFile(fmt::format("vs-{:016X}.glsl", spirv_id),
-                                                    source.data(), source.size());
+                if (!program.empty()) {
+                    const std::string_view source{program};
+                    VideoCore::FrameStateDump::SaveFile(fmt::format("vs-{:016X}.glsl", spirv_id),
+                                                        source.data(), source.size());
+                }
                 VideoCore::FrameStateDump::SaveFile(fmt::format("vs-{:016X}.spv", spirv_id),
                                                     spirv.data(), spirv.size() * sizeof(u32));
             }
@@ -225,10 +247,13 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVer
                 AppendVSSPIRV(vs_cache, spirv, spirv_id);
             }
             shader->module = CompileSPV(spirv, device);
-            LOG_SHADER_TIMING("VS compiled: glslang {:.1f} ms, module {:.2f} ms, on core {}, "
+            LOG_SHADER_TIMING("VS compiled: {} {:.2f} ms, module {:.2f} ms, {} words, on core {}, "
                               "queued {:.1f} ms before",
-                              ShaderTiming::MsBetween(compile_start, module_start),
-                              ShaderTiming::MsSince(module_start), ShaderTiming::CurrentCore(),
+                              use_spirv ? "SPIR-V" : "glslang",
+                              use_spirv ? ShaderTiming::MsBetween(generate_start, module_start)
+                                        : ShaderTiming::MsBetween(compile_start, module_start),
+                              ShaderTiming::MsSince(module_start), spirv.size(),
+                              ShaderTiming::CurrentCore(),
                               ShaderTiming::MsBetween(queued, compile_start));
             shader->MarkDone();
         });
@@ -244,20 +269,36 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVer
         LOG_NEW_OBJECT(Render_Vulkan, "New VS config {:016X}", config_hash);
 
         ExtraVSConfig extra_config = parent.CalcExtraConfig(config);
+        const bool use_spirv = parent.profile.vk_use_spirv_generator;
 
         [[maybe_unused]] const auto generate_start = ShaderTiming::Clock::now();
-        auto program =
-            Common::HashableString(GLSL::GenerateVertexShader(setup, config, extra_config));
-        LOG_SHADER_TIMING("VS generated: {:.2f} ms on the emulation thread, {} characters",
-                          ShaderTiming::MsSince(generate_start), std::string_view{program}.size());
-
-        if (program.empty()) {
-            LOG_ERROR(Render_Vulkan, "Failed to retrieve programmable vertex shader");
-            programmable_vertex_map.erase(config_hash);
-            return {};
+        Common::HashableString program;
+        std::vector<u32> direct_spirv;
+        u64 spirv_id{};
+        if (use_spirv) {
+            direct_spirv = SPIRV::GenerateVertexShader(setup, config, extra_config);
+            LOG_SHADER_TIMING("VS generated as SPIR-V: {:.2f} ms on the emulation thread, {} words",
+                              ShaderTiming::MsSince(generate_start), direct_spirv.size());
+            if (direct_spirv.empty()) {
+                LOG_ERROR(Render_Vulkan, "Failed to retrieve programmable vertex shader");
+                programmable_vertex_map.erase(config_hash);
+                return {};
+            }
+            spirv_id =
+                Common::ComputeHash64(direct_spirv.data(), direct_spirv.size() * sizeof(u32));
+        } else {
+            program =
+                Common::HashableString(GLSL::GenerateVertexShader(setup, config, extra_config));
+            LOG_SHADER_TIMING("VS generated: {:.2f} ms on the emulation thread, {} characters",
+                              ShaderTiming::MsSince(generate_start),
+                              std::string_view{program}.size());
+            if (program.empty()) {
+                LOG_ERROR(Render_Vulkan, "Failed to retrieve programmable vertex shader");
+                programmable_vertex_map.erase(config_hash);
+                return {};
+            }
+            spirv_id = program.Hash();
         }
-
-        u64 spirv_id = program.Hash();
         if (variant != 0) {
             spirv_id = Common::HashCombine(spirv_id, u64{variant});
         }
@@ -272,39 +313,70 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVer
         if (new_program) {
             LOG_NEW_OBJECT(Render_Vulkan, "New VS SPIRV {:016X}", spirv_id);
 
-            shader.program = std::move(program);
             const vk::Device device = parent.instance.GetDevice();
-            parent.shader_workers.QueueWork([device, &shader, this, spirv_id, variant,
-                                             queued = ShaderTiming::Clock::now()] {
-                PlaceBuildWorker(true);
-                shader.builder.store(BuilderId(), std::memory_order_relaxed);
-                CITRA_TRACE_SCOPE("Vulkan::CompileVS");
-                CITRA_HITCH_SCOPE(ShaderCompile);
-                CITRA_TRACE_COUNT(ShaderCompiles);
-                [[maybe_unused]] const auto compile_start = ShaderTiming::Clock::now();
-                auto spirv = CompileGLSL(shader.program, vk::ShaderStageFlagBits::eVertex);
+            if (use_spirv) {
+                // Direct SPIR-V VS generation (~0.15 ms) + vkCreateShaderModule (~0.05 ms) runs
+                // inline so the draw starts building its driver pipeline immediately instead of
+                // losing a frame to vs_pending; disk cache & shader dumps stay on the worker.
                 [[maybe_unused]] const auto module_start = ShaderTiming::Clock::now();
-#ifdef CITRA_ENABLE_TRACE_MARKERS
-                if (variant & Common::TraceMarkers::DumpShaders) {
-                    const std::string_view source{shader.program};
-                    VideoCore::FrameStateDump::SaveFile(fmt::format("vs-{:016X}.glsl", spirv_id),
-                                                        source.data(), source.size());
-                    VideoCore::FrameStateDump::SaveFile(fmt::format("vs-{:016X}.spv", spirv_id),
-                                                        spirv.data(), spirv.size() * sizeof(u32));
-                }
-#endif
-                if (variant == 0) {
-                    AppendVSSPIRV(vs_cache, spirv, spirv_id);
-                }
-                shader.program.clear();
-                shader.module = CompileSPV(spirv, device);
-                LOG_SHADER_TIMING("VS compiled: glslang {:.1f} ms, module {:.2f} ms, on core {}, "
-                                  "queued {:.1f} ms before",
-                                  ShaderTiming::MsBetween(compile_start, module_start),
-                                  ShaderTiming::MsSince(module_start), ShaderTiming::CurrentCore(),
-                                  ShaderTiming::MsBetween(queued, compile_start));
+                shader.module = CompileSPV(direct_spirv, device);
+                LOG_SHADER_TIMING("VS compiled: SPIR-V {:.2f} ms, module {:.2f} ms, {} words, "
+                                  "inline on the emulation thread",
+                                  ShaderTiming::MsBetween(generate_start, module_start),
+                                  ShaderTiming::MsSince(module_start), direct_spirv.size());
                 shader.MarkDone();
-            });
+                if (variant == 0 || (variant & Common::TraceMarkers::DumpShaders) != 0) {
+                    parent.shader_workers.QueueWork([this, spirv_id, variant,
+                                                     spirv = std::move(direct_spirv)]() mutable {
+                        PlaceBuildWorker(true);
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+                        if (variant & Common::TraceMarkers::DumpShaders) {
+                            VideoCore::FrameStateDump::SaveFile(
+                                fmt::format("vs-{:016X}.spv", spirv_id), spirv.data(),
+                                spirv.size() * sizeof(u32));
+                        }
+#endif
+                        if (variant == 0) {
+                            AppendVSSPIRV(vs_cache, spirv, spirv_id);
+                        }
+                    });
+                }
+            } else {
+                shader.program = std::move(program);
+                parent.shader_workers.QueueWork([device, &shader, this, spirv_id, variant,
+                                                 queued = ShaderTiming::Clock::now()] {
+                    PlaceBuildWorker(true);
+                    shader.builder.store(BuilderId(), std::memory_order_relaxed);
+                    CITRA_TRACE_SCOPE("Vulkan::CompileVS");
+                    CITRA_HITCH_SCOPE(ShaderCompile);
+                    CITRA_TRACE_COUNT(ShaderCompiles);
+                    [[maybe_unused]] const auto compile_start = ShaderTiming::Clock::now();
+                    auto spirv = CompileGLSL(shader.program, vk::ShaderStageFlagBits::eVertex);
+                    [[maybe_unused]] const auto module_start = ShaderTiming::Clock::now();
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+                    if (variant & Common::TraceMarkers::DumpShaders) {
+                        const std::string_view source{shader.program};
+                        VideoCore::FrameStateDump::SaveFile(
+                            fmt::format("vs-{:016X}.glsl", spirv_id), source.data(), source.size());
+                        VideoCore::FrameStateDump::SaveFile(fmt::format("vs-{:016X}.spv", spirv_id),
+                                                            spirv.data(),
+                                                            spirv.size() * sizeof(u32));
+                    }
+#endif
+                    if (variant == 0) {
+                        AppendVSSPIRV(vs_cache, spirv, spirv_id);
+                    }
+                    shader.program.clear();
+                    shader.module = CompileSPV(spirv, device);
+                    LOG_SHADER_TIMING("VS compiled: glslang {:.2f} ms, module {:.2f} ms, {} words, "
+                                      "on core {}, queued {:.1f} ms before",
+                                      ShaderTiming::MsBetween(compile_start, module_start),
+                                      ShaderTiming::MsSince(module_start), spirv.size(),
+                                      ShaderTiming::CurrentCore(),
+                                      ShaderTiming::MsBetween(queued, compile_start));
+                    shader.MarkDone();
+                });
+            }
         }
 
         if (variant == 0) {
@@ -425,24 +497,16 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
         Common::TraceMarkers::Experiments() &
         (Common::TraceMarkers::DumpShaders | Common::TraceMarkers::RelaxedShaderPrecision |
          Common::TraceMarkers::SkipLightingMath);
-    // One of the second set of switches changes the shaders too
-    const bool legacy_rounding =
-        (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyStageRounding) != 0;
     const bool full_combiners =
         (Common::TraceMarkers::Experiments4() & Common::TraceMarkers::FullPrecisionCombiners) != 0;
-    const bool legacy_lights =
-        (Common::TraceMarkers::Experiments4() & Common::TraceMarkers::LegacyLightOrder) != 0;
-    const auto named = [legacy_rounding, full_combiners, legacy_lights](u64 hash, u32 with) {
+    const auto named = [full_combiners](u64 hash, u32 with) {
         if (with != 0) {
             hash = Common::HashCombine(hash, u64{with});
         }
         if (full_combiners) {
             hash = Common::HashCombine(hash, u64{1} << 41);
         }
-        if (legacy_lights) {
-            hash = Common::HashCombine(hash, u64{1} << 42);
-        }
-        return legacy_rounding ? Common::HashCombine(hash, u64{1} << 40) : hash;
+        return hash;
     };
     // Frame dumps name the fragment shader of a draw as a dump of the shaders names its file
     CITRA_FRAME_DUMP("  vk fs {:016X}",
@@ -457,8 +521,8 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
 
         // Compiled by a worker, or by the build of a pipeline that needs it before a worker has
         // come to it (Shader::CompileIfUnclaimed)
-        shader.compile = [fs_config, user, this, &shader, fs_config_hash, variant, legacy_rounding,
-                          full_combiners, legacy_lights, queued = ShaderTiming::Clock::now()]() {
+        shader.compile = [fs_config, user, this, &shader, fs_config_hash, variant, full_combiners,
+                          queued = ShaderTiming::Clock::now()]() {
             CITRA_TRACE_SCOPE("Vulkan::CompileFS");
             CITRA_HITCH_SCOPE(ShaderCompile);
             CITRA_TRACE_COUNT(ShaderCompiles);
@@ -468,7 +532,7 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
             if (use_spirv && !fs_config.UsesSpirvIncompatibleConfig()) {
                 // (The variant the shader is named for, whatever the switches say by now)
                 spirv = SPIRV::GenerateFragmentShader(fs_config, parent.profile, !full_combiners,
-                                                      !legacy_lights);
+                                                      true);
 #ifdef CITRA_ENABLE_TRACE_MARKERS
                 if (variant & Common::TraceMarkers::RelaxedShaderPrecision) {
                     spirv = RelaxPrecision(spirv);
@@ -498,8 +562,7 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
             }
 #endif
 
-            if (user.IsCacheable() && variant == 0 && !legacy_rounding && !full_combiners &&
-                !legacy_lights) {
+            if (user.IsCacheable() && variant == 0 && !full_combiners) {
                 // Only cache to disk if the user config is cacheable
                 AppendFSSPIRV(fs_cache, spirv, fs_config_hash);
                 FSConfigEntry entry{.version = FSConfigEntry::EXPECTED_VERSION,
@@ -544,28 +607,48 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFixedGeometrySh
         if (new_shader) {
             LOG_NEW_OBJECT(Render_Vulkan, "New GS config {:016X}", gs_config_hash);
 
-            parent.shader_workers.QueueWork([gs_config, this, &shader, gs_config_hash]() {
-                PlaceBuildWorker(true);
-                shader.builder.store(BuilderId(), std::memory_order_relaxed);
-                CITRA_TRACE_SCOPE("Vulkan::CompileGS");
-                CITRA_HITCH_SCOPE(ShaderCompile);
-                CITRA_TRACE_COUNT(ShaderCompiles);
-                ExtraFixedGSConfig extra;
-                extra.use_clip_planes = parent.profile.has_clip_planes;
-                extra.separable_shader = true;
+            ExtraFixedGSConfig extra;
+            extra.use_clip_planes = parent.profile.has_clip_planes;
+            extra.separable_shader = true;
 
-                const auto code = GLSL::GenerateFixedGeometryShader(gs_config, extra);
-                const auto spirv = CompileGLSL(code, vk::ShaderStageFlagBits::eGeometry);
+            if (parent.profile.vk_use_spirv_generator) {
+                [[maybe_unused]] const auto start = ShaderTiming::Clock::now();
+                auto spirv = SPIRV::GenerateFixedGeometryShader(gs_config, extra);
                 shader.module = CompileSPV(spirv, parent.instance.GetDevice());
+                LOG_SHADER_TIMING("GS compiled: SPIR-V {:.2f} ms, {} words, inline",
+                                  ShaderTiming::MsSince(start), spirv.size());
                 shader.MarkDone();
+                parent.shader_workers.QueueWork(
+                    [gs_config, this, gs_config_hash, spirv = std::move(spirv)]() {
+                        PlaceBuildWorker(true);
+                        AppendGSSPIRV(gs_cache, spirv, gs_config_hash);
+                        GSConfigEntry entry{
+                            .version = GSConfigEntry::EXPECTED_VERSION,
+                            .gs_config = gs_config,
+                        };
+                        AppendGSConfig(gs_cache, entry, gs_config_hash);
+                    });
+            } else {
+                parent.shader_workers.QueueWork([gs_config, extra, this, &shader, gs_config_hash]() {
+                    PlaceBuildWorker(true);
+                    shader.builder.store(BuilderId(), std::memory_order_relaxed);
+                    CITRA_TRACE_SCOPE("Vulkan::CompileGS");
+                    CITRA_HITCH_SCOPE(ShaderCompile);
+                    CITRA_TRACE_COUNT(ShaderCompiles);
 
-                AppendGSSPIRV(gs_cache, spirv, gs_config_hash);
-                GSConfigEntry entry{
-                    .version = GSConfigEntry::EXPECTED_VERSION,
-                    .gs_config = gs_config,
-                };
-                AppendGSConfig(gs_cache, entry, gs_config_hash);
-            });
+                    const auto code = GLSL::GenerateFixedGeometryShader(gs_config, extra);
+                    const auto spirv = CompileGLSL(code, vk::ShaderStageFlagBits::eGeometry);
+                    shader.module = CompileSPV(spirv, parent.instance.GetDevice());
+                    shader.MarkDone();
+
+                    AppendGSSPIRV(gs_cache, spirv, gs_config_hash);
+                    GSConfigEntry entry{
+                        .version = GSConfigEntry::EXPECTED_VERSION,
+                        .gs_config = gs_config,
+                    };
+                    AppendGSConfig(gs_cache, entry, gs_config_hash);
+                });
+            }
         }
 
         return std::make_pair(gs_config_hash, &shader);
@@ -1289,16 +1372,31 @@ bool ShaderDiskCache::InitVSCache(const std::atomic_bool& stop_loading,
                 }
 
                 ExtraVSConfig extra_config = parent.CalcExtraConfig(config);
+                const bool use_spirv = parent.profile.vk_use_spirv_generator;
 
-                auto program_glsl = Common::HashableString(
-                    GLSL::GenerateVertexShader(*shader_setup, config, extra_config));
-                if (program_glsl.empty()) {
-                    LOG_ERROR(Render_Vulkan, "Failed to retrieve programmable vertex shader");
-                    programmable_vertex_map.erase(iter_config);
-                    continue;
+                Common::HashableString program_glsl;
+                std::vector<u32> direct_spirv;
+                u64 spirv_id{};
+                if (use_spirv) {
+                    direct_spirv =
+                        SPIRV::GenerateVertexShader(*shader_setup, config, extra_config);
+                    if (direct_spirv.empty()) {
+                        LOG_ERROR(Render_Vulkan, "Failed to retrieve programmable vertex shader");
+                        programmable_vertex_map.erase(iter_config);
+                        continue;
+                    }
+                    spirv_id = Common::ComputeHash64(direct_spirv.data(),
+                                                     direct_spirv.size() * sizeof(u32));
+                } else {
+                    program_glsl = Common::HashableString(
+                        GLSL::GenerateVertexShader(*shader_setup, config, extra_config));
+                    if (program_glsl.empty()) {
+                        LOG_ERROR(Render_Vulkan, "Failed to retrieve programmable vertex shader");
+                        programmable_vertex_map.erase(iter_config);
+                        continue;
+                    }
+                    spirv_id = program_glsl.Hash();
                 }
-
-                const u64 spirv_id = program_glsl.Hash();
 
                 auto [iter_prog, new_spirv] =
                     programmable_vertex_cache.try_emplace(spirv_id, parent.instance);
@@ -1308,7 +1406,9 @@ bool ShaderDiskCache::InitVSCache(const std::atomic_bool& stop_loading,
                 if (new_spirv) {
                     LOG_DEBUG(Render_Vulkan, "    compiling SPIRV.");
 
-                    auto spirv = CompileGLSL(program_glsl, vk::ShaderStageFlagBits::eVertex);
+                    auto spirv = use_spirv
+                                     ? std::move(direct_spirv)
+                                     : CompileGLSL(program_glsl, vk::ShaderStageFlagBits::eVertex);
 
                     iter_prog->second.module = CompileSPV(spirv, parent.instance.GetDevice());
                     iter_prog->second.MarkDone();
@@ -1768,15 +1868,17 @@ bool ShaderDiskCache::InitGSCache(const std::atomic_bool& stop_loading,
         extra.use_clip_planes = parent.profile.has_clip_planes;
         extra.separable_shader = true;
 
-        const auto code_glsl = GLSL::GenerateFixedGeometryShader(entry->gs_config, extra);
-
-        if (code_glsl.empty()) {
-            LOG_ERROR(Render_Vulkan, "Failed to retrieve fixed geometry shader");
-            fixed_geometry_shaders.erase(it);
-            continue;
+        if (parent.profile.vk_use_spirv_generator) {
+            spirv = SPIRV::GenerateFixedGeometryShader(entry->gs_config, extra);
+        } else {
+            const auto code_glsl = GLSL::GenerateFixedGeometryShader(entry->gs_config, extra);
+            if (code_glsl.empty()) {
+                LOG_ERROR(Render_Vulkan, "Failed to retrieve fixed geometry shader");
+                fixed_geometry_shaders.erase(it);
+                continue;
+            }
+            spirv = CompileGLSL(code_glsl, vk::ShaderStageFlagBits::eGeometry);
         }
-
-        spirv = CompileGLSL(code_glsl, vk::ShaderStageFlagBits::eGeometry);
         shader.module = CompileSPV(spirv, parent.instance.GetDevice());
         shader.MarkDone();
 

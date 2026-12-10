@@ -81,10 +81,7 @@ void PerfStats::BeginSVCProcessing() {
     // over a thousand timed a second there). The few calls that process GPU commands are
     // far longer than the rest and would make such an estimate jump: that part is timed
     // every time, and kept out of what is scaled up.
-    svc_sample_interval =
-        (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyEmulationOverheads)
-            ? 1
-            : SVC_SAMPLE_INTERVAL;
+    svc_sample_interval = SVC_SAMPLE_INTERVAL;
     svc_timed = (svc_count++ % svc_sample_interval) == 0;
     if (svc_timed) {
         start_svc_time = Clock::now();

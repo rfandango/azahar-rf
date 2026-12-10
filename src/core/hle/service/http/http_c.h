@@ -413,6 +413,8 @@ public:
         return ClCertA;
     }
 
+    void DecryptClCertA();
+
 private:
     /**
      * HTTP_C::Initialize service function
@@ -944,8 +946,6 @@ private:
                                           Context::Handle context_handle);
 
     [[nodiscard]] bool EnsureContextExists(IPC::RequestParser rp, Context::Handle context_handle);
-
-    void DecryptClCertA();
 
     std::shared_ptr<Kernel::SharedMemory> shared_memory = nullptr;
 

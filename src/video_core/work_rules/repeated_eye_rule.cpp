@@ -15,6 +15,9 @@
 namespace VideoCore {
 
 Vote RepeatedEyeRule::OnDraw(DrawFacts& facts) {
+    if (!allowed) {
+        return Vote::Carry;
+    }
     if (facts.IsImmediate()) {
         // A triangle that is not on record and cannot be compared
         const PAddr color = facts.Regs().framebuffer.framebuffer.GetColorBufferPhysicalAddress();
@@ -27,6 +30,7 @@ Vote RepeatedEyeRule::OnDraw(DrawFacts& facts) {
 }
 
 void RepeatedEyeRule::EndPass(const char* why) {
+    verifying = false;
     if (phase == Phase::Closed || phase == Phase::Second) {
         if (frames_alike >= FRAMES_ALIKE) {
             LOG_INFO(HW_GPU,
@@ -110,7 +114,9 @@ bool RepeatedEyeRule::LeavesOut(DrawFacts& facts) {
             left_out_now = 0;
             repeats = true;
             copied_at = NO_COPY;
-            leaving_out = frames_alike >= FRAMES_ALIKE && alike_target == target &&
+            // (not while this run is drawn to be checked, nor for a while after a check failed)
+            leaving_out = frames_alike >= FRAMES_ALIKE && alike_target == target && !verifying &&
+                          frame_number >= held_until &&
                           (Common::TraceMarkers::Experiments3() &
                            Common::TraceMarkers::KeepRepeatedPass) == 0;
         } else {
@@ -264,6 +270,9 @@ bool RepeatedEyeRule::LeavesOut(DrawFacts& facts) {
 }
 
 Vote RepeatedEyeRule::OnTransfer(const TransferFacts& facts) {
+    if (!allowed) {
+        return Vote::Carry;
+    }
     // Runs with no clear (see the class): an image is taken out of the target that is drawn
     // twice; and the watch for a game that draws one twice, once for each eye
     if (facts.source < twice_target_end && twice_target < facts.source_end) {
@@ -345,6 +354,11 @@ Vote RepeatedEyeRule::OnTransfer(const TransferFacts& facts) {
                              first.size());
             phase = Phase::Closed;
             first_went_to = dest;
+            // Now and then, where the second run would be left out: it is drawn after all,
+            // and the image it leaves held against the one the first run left, kept here
+            verifying = verify != nullptr && frames_alike >= FRAMES_ALIKE &&
+                        alike_target == target && frame_number >= held_until && verify->Due() &&
+                        verify->Keep(target, target_end);
         } else {
             CITRA_FRAME_DUMP("  a run of {} draws from a clear, but not for a buffer of the "
                              "left eye",
@@ -367,13 +381,21 @@ Vote RepeatedEyeRule::OnTransfer(const TransferFacts& facts) {
                          "of the right eye",
                          at, first.size(), repeats ? "all of them repeats" : "not all repeats",
                          left_out_now, to_right_eye ? "" : "not ");
+        if (whole && to_right_eye && verifying) {
+            verifying = false;
+            if (verify->Differs(Name(), target, target_end)) {
+                held_until = frame_number + HELD_AFTER_CHECK;
+                EndPass("its second run, drawn to be checked, made another image than its first");
+                break;
+            }
+        }
         if (whole && to_right_eye) {
             if (alike_target != target) {
                 alike_target = target;
                 frames_alike = 0;
             }
             completed = true;
-            if (++frames_alike == FRAMES_ALIKE) {
+            if (++frames_alike == FRAMES_ALIKE && frame_number >= held_until) {
                 LOG_INFO(HW_GPU,
                          "The game draws the image of the top screen twice at {:08X}, once for "
                          "each eye, and the two are the same: {} draws {} each, every "
@@ -399,6 +421,9 @@ Vote RepeatedEyeRule::OnTransfer(const TransferFacts& facts) {
 }
 
 Vote RepeatedEyeRule::OnFill(const FillFacts& facts) {
+    if (!allowed) {
+        return Vote::Carry;
+    }
     if (phase != Phase::Idle && facts.start < target_end && target < facts.end) {
         EndPass("a fill of its target came between");
     }
@@ -418,9 +443,13 @@ void RepeatedEyeRule::OnFrameEnd(const FrameFacts& facts) {
     frame_number++;
     // Runs are not paired across frames
     phase = Phase::Idle;
+    verifying = false;
     watched_went_left = false;
     watched_again = false;
     eyes.Remember(facts.top_screen);
+    // (While it may not leave anything out it follows nothing: a frame without a second run
+    // that repeats has what was learned forgotten, above)
+    allowed = facts.second_eye_rules;
 }
 
 } // namespace VideoCore

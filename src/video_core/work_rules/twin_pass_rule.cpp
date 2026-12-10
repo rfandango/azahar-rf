@@ -35,7 +35,15 @@ u32 NibblesOf(Pica::TexturingRegs::TextureFormat format) {
 
 } // Anonymous namespace
 
+void TwinPassRule::MeasureApart() {
+    if (apart_pending) {
+        apart_pending = false;
+        verify->Apart(Name(), kept);
+    }
+}
+
 Vote TwinPassRule::OnDraw(DrawFacts& facts) {
+    MeasureApart();
     if (facts.IsImmediate()) {
         CarryOutCopy("a triangle given vertex by vertex is drawn");
         return Vote::Carry;
@@ -65,12 +73,14 @@ Vote TwinPassRule::OnDraw(DrawFacts& facts) {
 }
 
 Vote TwinPassRule::OnFill([[maybe_unused]] const FillFacts& facts) {
+    MeasureApart();
     CarryOutCopy("a fill came");
     EndRuns();
     return Vote::Carry;
 }
 
 Vote TwinPassRule::OnTransfer(const TransferFacts& facts) {
+    MeasureApart();
     CarryOutCopy("a transfer came");
     if (NewRowsRead(facts.source, facts.source_end) != 0) {
         NoteRead(facts.source, facts.source_end, "a transfer");
@@ -80,14 +90,17 @@ Vote TwinPassRule::OnTransfer(const TransferFacts& facts) {
 }
 
 void TwinPassRule::OnOtherWork() {
+    MeasureApart();
     CarryOutCopy("the result of a command list is put back");
 }
 
 void TwinPassRule::OnFrameEnd([[maybe_unused]] const FrameFacts& facts) {
+    MeasureApart();
     CarryOutCopy("the frame ended");
 }
 
 void TwinPassRule::OnGameAccess(PAddr from, PAddr to, bool write) {
+    MeasureApart();
     if (kept.rows == 0) {
         return;
     }
@@ -110,6 +123,7 @@ void TwinPassRule::OnGameAccess(PAddr from, PAddr to, bool write) {
 }
 
 void TwinPassRule::OnSettle() {
+    MeasureApart();
     CarryOutCopy("what the GPU drew is written out");
     // Surfaces are made anew after this: the copy is looked at afresh
     kept = {};
@@ -309,7 +323,7 @@ bool TwinPassRule::PutsOffCopy(DrawFacts& facts) {
     const u64 all = copy.rows == 64 ? ~u64{0} : (u64{1} << copy.rows) - 1;
     const bool puts_off =
         compared && frames_alike >= FRAMES_ALIKE && keep_frames > FRAMES_ALIKE &&
-        (rows_read & all) != all &&
+        (rows_read & all) != all && !verifying &&
         (Common::TraceMarkers::Experiments3() & Common::TraceMarkers::KeepSecondScenePass) == 0 &&
         (Common::TraceMarkers::Experiments4() & Common::TraceMarkers::KeepSceneCopy) == 0;
     if (!puts_off) {
@@ -343,6 +357,7 @@ void TwinPassRule::EndRuns() {
         frames_alike = 0;
     }
     phase = Phase::Idle;
+    verifying = false;
     run_target = 0;
     run_draws = 0;
 }
@@ -542,7 +557,7 @@ bool TwinPassRule::LeavesOut(DrawFacts& facts) {
             at = 0;
             left_out_now = 0;
             twins = compared;
-            leaving_out = compared && frames_alike >= FRAMES_ALIKE &&
+            leaving_out = compared && frames_alike >= FRAMES_ALIKE && !verifying &&
                           (Common::TraceMarkers::Experiments3() &
                            Common::TraceMarkers::KeepSecondScenePass) == 0;
         } else {
@@ -588,6 +603,14 @@ bool TwinPassRule::LeavesOut(DrawFacts& facts) {
             }
             const bool leave_out = leaving_out && whole && left_out_now == at;
             blending = true;
+            if (verifying) {
+                // Both passes were drawn and the blending is about to be: measured at the next
+                // thing the rule is told of, where every draw of the second pass was a twin
+                // (the frame is one the rule would have left the pass out of) and the copy
+                // between the passes is nothing but a copy
+                verifying = false;
+                apart_pending = twins && whole && kept.rows != 0;
+            }
             if (leave_out && pending) {
                 // Nobody reads what the copy would have kept
                 pending = false;
@@ -643,7 +666,17 @@ bool TwinPassRule::LeavesOut(DrawFacts& facts) {
             keep = color;
             first_draws = run_draws;
             compared = first.size() == run_draws;
+            // Now and then, where the second pass would be left out: it and the blending are
+            // drawn after all, the copy between the passes is not put off, and the two images
+            // are measured against each other (RuleVerify::Apart)
+            verifying = verify != nullptr && watched_target == target && compared &&
+                        frames_alike >= FRAMES_ALIKE && verify->Due();
             const bool put_off = watched_target == target && PutsOffCopy(facts);
+            if (verifying) {
+                const u32 span =
+                    kept.rows == 0 ? 0 : (kept.rows - 1) * kept.stride_bytes + kept.row_bytes;
+                verifying = span != 0 && verify->Keep(kept.source, kept.source + span);
+            }
             if (!put_off) {
                 // The draw makes all of it anew
                 rows_stale = 0;

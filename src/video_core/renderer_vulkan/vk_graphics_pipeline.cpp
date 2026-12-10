@@ -82,6 +82,11 @@ Shader::Shader(const Instance& instance, vk::ShaderStageFlagBits stage, std::str
     MarkDone();
 }
 
+Shader::Shader(const Instance& instance, std::span<const u32> spirv) : Shader{instance} {
+    module = CompileSPV(spirv, instance.GetDevice());
+    MarkDone();
+}
+
 Shader::~Shader() {
     if (device && module) {
         device.destroyShaderModule(module);
@@ -261,9 +266,7 @@ void PlaceBuildWorker(bool background, [[maybe_unused]] int normal_nice) {
     constexpr int BELOW_OTHERS = 10;
     WorkerPlace* const place = OwnPlace();
     const Placement wanted =
-        (Common::TraceMarkers::Experiments5() & Common::TraceMarkers::LegacyBuildPlacement)
-            ? Placement::AsMade
-        : background && place && background_builds_throttled.load(std::memory_order_relaxed)
+        background && place && background_builds_throttled.load(std::memory_order_relaxed)
             ? Placement::HeldBack
             : Placement::AllCores;
     static thread_local cpu_set_t made_cores;
@@ -401,10 +404,6 @@ bool GraphicsPipeline::TryBuild(bool wait_built, bool for_draw) {
     // milliseconds later (Monster Hunter 4 Ultimate after a save state: 474 ms median).
     const bool shaders_pending = std::any_of(
         stages.begin(), stages.end(), [](Shader* shader) { return shader && !shader->IsDone(); });
-    if (!wait_built && shaders_pending &&
-        (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyPipelineQueueing)) {
-        return false;
-    }
 
     // Ask the driver if it can give us the pipeline quickly.
     if (!shaders_pending && instance.IsPipelineCreationCacheControlSupported()) {
@@ -571,8 +570,7 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
     const bool blend_copies_source =
         color_op == vk::BlendOp::eAdd && alpha_op == vk::BlendOp::eAdd &&
         src_color_factor == vk::BlendFactor::eOne && dst_color_factor == vk::BlendFactor::eZero &&
-        src_alpha_factor == vk::BlendFactor::eOne && dst_alpha_factor == vk::BlendFactor::eZero &&
-        (Common::TraceMarkers::Experiments() & Common::TraceMarkers::LegacyOpaqueBlend) == 0;
+        src_alpha_factor == vk::BlendFactor::eOne && dst_alpha_factor == vk::BlendFactor::eZero;
 
     const vk::PipelineColorBlendAttachmentState colorblend_attachment = {
         .blendEnable = blending.blend_enable && !blend_copies_source,
@@ -814,10 +812,18 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required, bool for_waiting_dra
                     part_info.flags |=
                         vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequiredEXT;
                 }
-                // (The stand-in's fragment stage goes into the cache kept for it)
+                // The stand-in's fragment stage and the pass-through vertex shaders (narrow/wide,
+                // TRIVIAL_VERTEX_SHADER=0 / WIDE_TRIVIAL_VERTEX_SHADER=1 without a geometry shader)
+                // are identical across every title: keeping both in the shared stand-in driver
+                // cache lets WarmStandIn and StandInOnCpu hit the driver cache synchronously on
+                // frame 0 of a cold title.
                 vk::PipelineCache part_cache = pipeline_cache;
-                if (subset == Subset::eFragmentShader &&
-                    IsStandInShader(info.state.shader_ids[1])) {
+                const bool is_shared_trivial_vs =
+                    subset == Subset::ePreRasterizationShaders && info.state.shader_ids[0] <= 1 &&
+                    info.state.shader_ids[2] == 0;
+                if ((subset == Subset::eFragmentShader &&
+                     IsStandInShader(info.state.shader_ids[1])) ||
+                    is_shared_trivial_vs) {
                     if (const VkPipelineCache own =
                             stand_in_driver_cache.load(std::memory_order_acquire)) {
                         part_cache = vk::PipelineCache{own};

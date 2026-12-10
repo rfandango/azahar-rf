@@ -30,7 +30,9 @@ namespace Loader::BootCode {
  * cartridge has it, and after a load the game's process gets, of its code and read-only data,
  * the places a patch writes as this boot made them (and those the patch of the boot that saved
  * the state wrote, taken out again), the memory a mod needs beyond the game's .bss, and, of its
- * writable data, what the patches set where the game has not changed it since. Only for a state
+ * writable data, what the patches set where the game has not changed it since, and the values a
+ * mod keeps otherwise than the game where the game sets them only once (a scene's frame rate:
+ * FileSys::BundledMods::ValueChange), its mods' way or the game's. Only for a state
  * of the same version of the game: its code may differ from the cartridge's by what patches
  * write, and by no more.
  *

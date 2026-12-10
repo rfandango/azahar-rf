@@ -95,7 +95,10 @@ android {
                     "-DANDROID_ARM_NEON=true", // cryptopp requires Neon to work
                     "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON", // Support Android 15 16KiB page
                     // sizes
-                    "-DENABLE_GDBSTUB=OFF" // Disable GDB stub
+                    "-DENABLE_GDBSTUB=OFF", // Disable GDB stub
+                    // Vulkan only: the GPU decoder thread and what is built on it need it,
+                    // and a second renderer is a second path through all of that
+                    "-DENABLE_OPENGL=OFF"
                 )
             }
         }
@@ -177,9 +180,11 @@ android {
         // Attaches 'profile' suffix to the version. The package name is the release build's: the
         // two are the same app and install over each other, with its data kept, when both are
         // signed with the same key. See tools/android-profiling/README.md.
+        // -Pchecked makes it the checked build: the same app again, with the checks of
+        // src/common/checked.h compiled in (-DENABLE_CHECKS=ON), named "-checked".
         register("profile") {
             initWith(getByName("release"))
-            versionNameSuffix = "-profile"
+            versionNameSuffix = if (project.hasProperty("checked")) "-checked" else "-profile"
             signingConfig = signingConfigs.getByName("debug")
             isDebuggable = false
             isJniDebuggable = false
@@ -196,6 +201,11 @@ android {
                             "-DENABLE_PROFILING=OFF"
                         } else {
                             "-DENABLE_PROFILING=ON"
+                        },
+                        if (project.hasProperty("checked")) {
+                            "-DENABLE_CHECKS=ON"
+                        } else {
+                            "-DENABLE_CHECKS=OFF"
                         }
                     )
                 }

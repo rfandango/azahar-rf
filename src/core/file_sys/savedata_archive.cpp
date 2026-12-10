@@ -234,7 +234,9 @@ Result SaveDataArchive::CreateFile(const FileSys::Path& path, u64 size, u32 attr
 
     if (size == 0) {
         if (allow_zero_size_create) {
-            FileUtil::CreateEmptyFile(full_path);
+            if (!FileUtil::CreateEmptyFile(full_path)) {
+                return ResultInsufficientSpace;
+            }
             return ResultSuccess;
         } else {
             LOG_DEBUG(Service_FS, "Zero-size file is not supported");
@@ -245,10 +247,13 @@ Result SaveDataArchive::CreateFile(const FileSys::Path& path, u64 size, u32 attr
     FileUtil::IOFile file(full_path, "wb");
     // Creates a sparse file (or a normal file on filesystems without the concept of sparse files)
     // We do this by seeking to the right size, then writing a single null byte.
-    if (file.Seek(size - 1, SEEK_SET) && file.WriteBytes("", 1) == 1) {
+    if (file.IsOpen() && file.Seek(static_cast<s64>(size - 1), SEEK_SET) &&
+        file.WriteBytes("", 1) == 1 && file.IsGood() && file.Flush() && file.Close()) {
         return ResultSuccess;
     }
 
+    file.Close();
+    FileUtil::Delete(full_path);
     LOG_ERROR(Service_FS, "Too large file");
     return Result(ErrorDescription::TooLarge, ErrorModule::FS, ErrorSummary::OutOfResource,
                   ErrorLevel::Info);

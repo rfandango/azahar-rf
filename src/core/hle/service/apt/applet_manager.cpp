@@ -19,6 +19,7 @@
 #include "core/hle/service/cfg/cfg.h"
 #include "core/hle/service/gsp/gsp_gpu.h"
 #include "core/hle/service/hid/hid.h"
+#include "core/memory/guest_write.h"
 #include "video_core/utils.h"
 
 SERVICE_CONSTRUCT_IMPL(Service::APT::AppletManager)
@@ -1696,12 +1697,11 @@ void AppletManager::TransferCapturedFramebuffers() {
     constexpr u32 VRAM_TRANSFER_OFFSET = 0x500000;
 
     const VAddr dst_vaddr = Memory::VRAM_VADDR + VRAM_TRANSFER_OFFSET;
-    auto dst_ptr = system.Memory().GetPointer(dst_vaddr);
-
-    memcpy(dst_ptr, framebuffer_backup.data(), framebuffer_backup.size());
-
-    system.Memory().RasterizerFlushVirtualRegion(dst_vaddr, framebuffer_backup.size(),
-                                                 Memory::FlushMode::Invalidate);
+    Memory::GuestWrite write{system.Memory(), dst_vaddr,
+                             static_cast<u32>(framebuffer_backup.size())};
+    if (write) {
+        memcpy(write.Data(), framebuffer_backup.data(), framebuffer_backup.size());
+    }
 }
 
 void AppletManager::LoadInputDevices() {

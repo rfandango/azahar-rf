@@ -9,6 +9,7 @@
 #include <optional>
 #include "common/common_types.h"
 #include "common/resolution_scale.h"
+#include "video_core/heuristics/resolution_policy.h"
 #include "core/frontend/framebuffer_layout.h"
 #include "video_core/rasterizer_interface.h"
 
@@ -214,28 +215,12 @@ private:
     u64 limited_game_frames = 0; /// Guest frame count at the last LimitFramesAheadOfGpu call
 
     std::atomic<u32> scale_reduction{0}; /// Whole factors the resolution scale is lowered by
-    // The stretch of VBlanks the GPU's load is being added up over
-    bool load_window_open = false;
-    std::chrono::steady_clock::time_point load_window_start{};
-    u32 load_window_vblanks = 0;
-    std::chrono::nanoseconds load_window_busy{};      /// The GPU at work
-    std::chrono::nanoseconds load_window_waited{};    /// The emulation waiting for it
-    std::chrono::microseconds load_window_work{};     /// The host at work on the emulation
-    std::chrono::microseconds load_window_emulated{}; /// Emulated time
-    u64 load_window_game_frames = 0;                  /// The game's frame count at its start
-    // See ModelledGpuCostsFrames: the state, and stretches in a row that speak for the other
+    // See ModelledGpuCostsFrames: the state
     std::atomic<bool> modelled_gpu_costs_frames{false};
     std::atomic<bool> gpu_time_wanted{false};
     std::atomic<s64> last_vblank_gpu_ns{0};
-    u32 model_change_windows = 0;
-    // Stretches in a row, see GovernResolution
-    u32 overloaded_windows = 0;
-    u32 roomy_windows = 0;
-    u32 calm_windows = 0;
-    u32 settling_windows = 0;
-    u32 windows_since_raise = 0;
-    bool raise_unproven = false;
-    u32 raise_patience = 0;
+    /// Isolated dynamic resolution & GPU-model pacing controller (heuristics/resolution_policy.h).
+    ResolutionPolicy resolution_policy;
 
     u32 screen_revision = 1;    /// Counts the changes NotifyScreenChanged was told about
     u32 presented_revision = 0; /// Its value at the last VBlank

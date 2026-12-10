@@ -338,7 +338,44 @@
     <string name="simulate_3ds_gpu_timings_description">Delays GPU completion events based on measurements taken from real hardware, so that games have more realistic GPU time measurements. Helps stabilize dynamic FPS games. Disabling this feature may improve performance in some rare cases at the cost of stability.</string>
     <string name="advanced">Advanced</string>
     <string name="mods">Mods</string>
+    <string name="mod_badge_60" translatable="false">60</string>
+    <string name="mod_badge_120" translatable="false">120</string>
+    <string name="mod_badge_60_desc">60 FPS mod available</string>
+    <string name="mod_badge_120_desc">120 FPS mod available</string>
+    <string name="mods_builtin_section">Built-in mods</string>
+    <string name="mods_external_section">External mods</string>
+    <string name="mods_add_folder">Add folder</string>
     <string name="mods_none">There are no built-in mods for this game.</string>
+    <string name="mods_external_none">No external mods added yet. Tap Add folder to import a mod folder containing files such as code.ips, code.bps, exheader.bin, exefs/, or romfs/.</string>
+    <string name="mods_external_legacy_hint">Note: Unmanaged mod files were also found directly inside load/mods/%1$s/ and will remain active.</string>
+    <string name="mods_external_added">Added %1$s</string>
+    <string name="mods_external_open_failed">Could not open the selected folder.</string>
+    <string name="mods_external_no_files">No mod files found in this folder. Pick a folder containing code.ips, code.bps, exheader.bin, exefs/, or romfs/.</string>
+    <string name="mods_external_storage_error">Could not access the Azahar mods folder.</string>
+    <string name="mods_external_copy_failed">Failed to copy mod files.</string>
+    <string name="mods_delete_title">Remove external mod?</string>
+    <string name="mods_delete_message">Remove \"%1$s\" from Azahar? Your original folder will not be deleted.</string>
+    <string name="mods_delete_confirm">Remove</string>
+    <string name="mods_delete_content_desc">Remove %1$s</string>
+    <string name="mods_part_code_ips">Code patch (IPS)</string>
+    <string name="mods_part_code_bps">Code patch (BPS)</string>
+    <string name="mods_part_code_bin">Code binary</string>
+    <string name="mods_part_exheader">ExHeader</string>
+    <string name="mods_part_romfs_bin">RomFS image</string>
+    <string name="mods_part_romfs_files">RomFS (%1$d files)</string>
+    <string name="mods_part_other">Mod files</string>
+    <string name="mods_conflict_title">Mod conflict detected</string>
+    <string name="mods_conflict_message">Enabling \"%1$s\" may conflict with active mods:\n\n%2$s</string>
+    <string name="mods_conflict_enable_anyway">Enable anyway</string>
+    <string name="mods_conflict_keep_disabled">Keep disabled</string>
+    <string name="mods_conflict_exheader">Both mods include exheader.bin; only one can be loaded.</string>
+    <string name="mods_conflict_code_overlap">Both mods patch overlapping parts of the game\'s code.</string>
+    <string name="mods_conflict_code_binary">Both mods modify the game executable (code.bps / code.bin) and cannot be combined safely.</string>
+    <string name="mods_conflict_romfs_bin">Both mods replace the entire RomFS (romfs.bin); only one can be loaded.</string>
+    <string name="mods_conflict_romfs_bin_layered">A full romfs.bin overrides LayeredFS (romfs/) files from the other mod.</string>
+    <string name="mods_conflict_romfs_files">Both mods modify %1$d of the same RomFS file(s) (e.g. %2$s).</string>
+    <string name="mods_conflict_builtin_exheader">%1$s does not support this mod\'s exheader.bin and will be skipped at boot.</string>
+    <string name="mods_conflict_builtin_code_binary">This mod replaces or BPS-patches the game executable and may break %1$s.</string>
     <string name="mods_for_version">For %1$s.</string>
     <string name="mods_needs_120hz">Needs a screen that refreshes at 120 Hz.</string>
     <string name="mods_credit">Credit: %1$s</string>
@@ -564,6 +601,7 @@
     <string name="emulation_menu_help">Press Back to access the menu.</string>
     <string name="emulation_save_state">Save State</string>
     <string name="emulation_load_state">Load State</string>
+    <string name="no_savestates">No save states found</string>
     <string name="emulation_empty_state_slot">Slot %1$d</string>
     <string name="emulation_occupied_state_slot">Slot %1$d - %2$tF %2$tR</string>
     <string name="emulation_show_fps">Show FPS</string>
@@ -715,7 +753,7 @@
     <string name="invalid_system_mode">Invalid system mode</string>
     <string name="invalid_system_mode_message">New 3DS exclusive applications cannot be loaded without enabling the New 3DS mode.</string>
     <string name="shader_cache_crash">Shader Cache Crash</string>
-    <string name="shader_cache_crash_message"><![CDATA[Azahar closed unexpectedly the last time it built the shader cache of the current title. The graphics driver may have crashed on one of the cached shaders, and continuing may crash again.<br/><br/>To reset the shader cache, long press the application in the application list, tap <b>Delete Shader Cache</b> and select <b>Vulkan</b>.]]></string>
+    <string name="shader_cache_crash_message"><![CDATA[Azahar closed unexpectedly the last time it built the shader cache of the current title. The graphics driver may have crashed on one of the cached shaders, and continuing may crash again.<br/><br/>To reset the shader cache, long press the application in the application list and tap <b>Delete Shader Cache</b>.]]></string>
     <string name="savestate_build_mismatch_message"><![CDATA[Could not load savestate because it was created on a different Azahar version:<br/><b>Azahar %1$s</b>.<br/><br/>Please read our blog entry <a href="https://azahar-emu.org/blog/understanding-save-states/">understanding savestates</a> for more information.<br/><br/>To recover your progress, downgrade to <b>Azahar %1$s</b>, load this savestate and use the application\'s built-in save functionality.]]></string>
 
     <!-- Disk Shader Cache -->

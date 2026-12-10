@@ -155,14 +155,12 @@ void KeepOffSlowCores() {
     if (!cores) {
         return;
     }
-    static thread_local int current = -1;
-    const int wanted =
-        (Common::TraceMarkers::Experiments() & Common::TraceMarkers::LegacyThreadPlacement) ? 0 : 1;
-    if (wanted == current) {
+    static thread_local bool placed = false;
+    if (placed) {
         return;
     }
-    current = wanted;
-    const cpu_set_t& set = wanted ? cores->fast : cores->all;
+    placed = true;
+    const cpu_set_t& set = cores->fast;
     if (sched_setaffinity(0, sizeof(set), &set) != 0) {
         LOG_WARNING(Frontend, "Could not set the cores of the emulation thread: {}", errno);
     } else {

@@ -12,6 +12,8 @@
 
 #include "core/hle/result.h"
 #include "core/hle/service/gsp/gsp_interrupt.h"
+#include "core/memory/gpu_wait_reason.h"
+#include "video_core/heuristics/pacing_policy.h"
 
 namespace Service::GSP {
 struct Command;
@@ -78,38 +80,33 @@ public:
     Result Submit(const Service::GSP::Command& command);
 
     /// What the emulation thread waits for the decoding thread for, see WaitIdle
-    enum class WaitReason : u32 {
-        Other,
-        Command,      ///< A command that is not handed over is to be executed
-        Register,     ///< A register of the emulated GPU is read or written
-        BufferSwap,   ///< The game says which of its buffers is to be shown
-        VBlank,       ///< A frame is shown
-        MemoryAccess, ///< The game reads or writes memory the rasterizer keeps
-        MapPages,     ///< The game's memory is mapped anew
-        NothingToRun, ///< No thread of the game has anything to do
-        // A memory access, by what the game touches (Memory::MemorySystem::Impl::AccessKind)
-        ReadGpuNewer,         ///< A read of what a surface holds newer than memory
-        ReadGpuWritten,       ///< A read of a page that what is still to be decoded may write
-        ReadWatched,          ///< A read of a page a draw reads in place
-        WriteSurface,         ///< A write into what a surface covers
-        WriteWatched,         ///< A write to a page a draw reads in place
-        WriteVertexData,      ///< A write to vertex data the decoder read before
-        WriteIndexData,       ///< To index data
-        WriteTexture,         ///< To a texture it loaded
-        WriteCalledList,      ///< To a command list called from others
-        WriteOtherReference,  ///< To something else it read
-        WriteBesideReference, ///< To a page it reads from, but not to what it read of it
-        WriteGpuWritten,      ///< To a page that what is still to be decoded may write
-        /// To or from a page that what is still to be decoded may write, but not to or from
-        /// what it writes of it, nor what a surface covers: let through without waiting
-        BesideGpuWritten,
-        Count,
+    using WaitReason = Memory::GpuWaitReason;
+
+    /// Zero-size compile-time proof that the GPU decoder thread is idle (Plan E3).
+    /// Only GPU::WaitIdle() can construct one; emulation-thread GPU-state entry points take it
+    /// by value so forgetting a WaitIdle becomes a compile error with zero runtime cost.
+    class IdleToken {
+    private:
+        friend class GPU;
+        IdleToken() = default;
+    };
+
+    /// Reason for resetting learned heuristic state across all GPU/PICA/renderer policies (A-2).
+    enum class ResetReason : u8 {
+        ClearAll,
+        StateLoad,
+        TitleSwitch,
+        RendererReset,
     };
 
     /// Returns when nothing that was handed to Submit is left to do. Everything the
     /// emulation thread does with the emulated GPU's state goes through this first, so that
     /// only one thread at a time is at it. Does nothing on the decoding thread itself.
-    void WaitIdle(WaitReason reason = WaitReason::Other);
+    IdleToken WaitIdle(WaitReason reason = WaitReason::Other);
+
+    /// Central coordinator that resets learned heuristic state uniformly across PICA,
+    /// WorkRules, RenderPace, and the Vulkan rasterizer (Phase 2 A-2).
+    void ResetHeuristics(ResetReason reason, IdleToken idle);
 
     /// Raises the interrupts of the commands that are done since this was last called.
     /// Emulation thread only.
@@ -167,6 +164,7 @@ public:
     /// MemoryTransfer). The hold is no part of a save state, so this is called before one is
     /// made: the game in it would wait for good otherwise.
     void FinishHeldTransfer();
+    void FinishHeldTransfer(IdleToken idle);
 
 #ifdef ENABLE_FREECAM
     /// Sets the free camera transform, a transform matrix applied to the position
@@ -180,6 +178,14 @@ public:
 
     /// Releases the renderer (for GL context destroy in libretro)
     void ReleaseRenderer();
+
+    /// Detaches GSP interrupt callbacks, unschedules VBlank timing, and clears transient decoder
+    /// queue state before reusing GPU (Vulkan + shader/pipeline cache) across a save-state load.
+    void PrepareForStateLoad();
+
+    /// Re-registers GPU::VBlankCallback after Core::Timing has been reset and re-enables GPU
+    /// reference tracking in MemorySystem.
+    void RebindTiming();
 
 private:
     void DecoderLoop();
@@ -229,38 +235,16 @@ private:
     /// to the screen, which is also told of what is displayed and of what the game reads
     std::unique_ptr<WorkRules> work_rules;
     FrameLiveness* frame_liveness{};
+    /// The check the rules ask for now and then (VideoCore::RuleVerify), see gpu.cpp
+    class TargetCheck;
+    std::unique_ptr<TargetCheck> rule_verify;
 
-    /// Pacing of a game whose render loop does not wait for the display, see MemoryTransfer.
+    /// Pacing of a game whose render loop does not wait for the display (heuristics/pacing_policy.h).
     /// Not part of a save state: it settles again within a few frames, and what is held is let
     /// go before a state is made.
-    struct RenderPace {
-        /// Buffers the game has shown the top screen from lately (left eye)
-        std::array<PAddr, 4> shown{};
-        u32 shown_next{};
-        /// The one of them an image was copied into since the last VBlank, or 0
-        PAddr filled{};
-        /// The one whose copy is being held for the VBlank, or 0
-        PAddr held{};
-        u64 held_delay{};
-        /// VBlank periods in which a second image for the top screen was finished, the latest
-        /// in bit 0 (the current one in `ahead_now`): only a game that does so again and again
-        /// is paced, see GPU::PacesAhead
-        u32 ahead_history{};
-        bool ahead_now{};
-        bool reported{};
-        /// Bytes a row of the top screen's buffers, where the game is told "done" at
-        /// hand-over: then all of this is the emulation thread's, see GPU::Submit
-        u32 stride{};
-    };
-    RenderPace render_pace;
+    PacingPolicy render_pace;
 
 private:
-    /// A copy that finishes a second image for the top screen within this VBlank period has
-    /// come: whether its completion is held for the VBlank (RenderPace)
-    bool PacesAhead();
-    /// The VBlank: the period that ends goes into RenderPace::ahead_history
-    void EndPacePeriod();
-
     friend class FrameLiveness;
     friend class RightEyeDisabler;
     struct Impl;

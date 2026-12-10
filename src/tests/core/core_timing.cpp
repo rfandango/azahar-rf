@@ -196,4 +196,41 @@ TEST_CASE("CoreTiming[ChainScheduling]", "[core]") {
     REQUIRE(MAX_SLICE_LENGTH == timing.GetTimer(0)->GetDowncount());
 }
 
+TEST_CASE("ClockGovernorPolicy: N3DS throttle, O3DS burst immunity, floor, and step-up",
+          "[core]") {
+    Core::ClockGovernorPolicy policy;
+    using T = Core::ClockGovernorPolicy::Thresholds;
+
+    // 1. N3DS (asked=3.0): overloaded + CPU-bound (> ALL_OF_IT) steps down proportionally.
+    const double throttled =
+        policy.EvaluateStretch(/*granted=*/3.0, /*asked=*/3.0, /*load=*/1.2, /*own_load=*/1.2,
+                               /*busiest=*/0.95, /*console_floor=*/false);
+    CHECK(throttled < 3.0);
+    CHECK(throttled >= 1.0);
+
+    // 2. When load < ROOM, steps up gradually capped by STEP_UP (1.1x).
+    const double raised = policy.EvaluateStretch(throttled, 3.0, 0.5, 0.5, 0.95, false);
+    CHECK(raised > throttled);
+    CHECK(raised <= throttled * T::STEP_UP + 1e-6);
+
+    // 3. At O3DS clock (1.0): requires FOR_A_WHILE (3) consecutive overloaded own_load stretches
+    // before dropping below 1.0x (immune to 1-2 stretch JIT bursts).
+    policy.Reset();
+    for (u32 i = 1; i < T::FOR_A_WHILE; ++i) {
+        CHECK(policy.EvaluateStretch(1.0, 1.0, 1.3, 1.3, 0.95, false) == 1.0);
+    }
+    const double below = policy.EvaluateStretch(1.0, 1.0, 1.3, 1.3, 0.95, false);
+    CHECK(below < 1.0);
+    CHECK(below >= T::LEAST);
+
+    // 4. ConsoleClockFloor clamps granted back up to 1.0x immediately.
+    CHECK(policy.EvaluateStretch(below, 1.0, 1.3, 1.3, 0.95, /*console_floor=*/true) == 1.0);
+
+    // 5. Pause rejection (> NOT_A_MEASURE_US) resets accumulator and preserves granted.
+    policy.Reset();
+    const double kept = policy.StepVBlank(2.5, 3.0, 16667, T::NOT_A_MEASURE_US + 1, 1000, 1.0,
+                                          false, 1, [](std::size_t, u64&, u64&) {});
+    CHECK(kept == 2.5);
+}
+
 // TODO: Add tests for multiple timers

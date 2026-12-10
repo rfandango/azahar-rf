@@ -415,8 +415,7 @@ private:
  * @param config ShaderCacheKey object generated for the current Pica state, used for the shader
  *               configuration (NOTE: Use state in this struct only, not the Pica registers!)
  * @param half_combiners whether the combiners are marked as needing no more than half precision
- * @param light_blocks whether a light that adds nothing at a pixel is skipped there; false is
- *                     the old order (Common::TraceMarkers::LegacyLightOrder)
+ * @param light_blocks whether a light that adds nothing at a pixel is skipped there
  * @returns The words of the SPIR-V module
  */
 std::vector<u32> GenerateFragmentShader(const FSConfig& config, const Profile& profile,

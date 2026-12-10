@@ -14,6 +14,7 @@
 
 #include "common/math_util.h"
 #include "video_core/renderer_vulkan/vk_common.h"
+#include "video_core/renderer_vulkan/vk_render_pass_policy.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 
 namespace VideoCore {
@@ -106,6 +107,10 @@ public:
 
     /// Ends the render pass that is open and holds the clear back
     void DeferClear(DeferredClear&& clear);
+
+    /// Closes any open/suspended pass, flushes deferred clears, and resets depth/suspend tracking
+    /// before clearing all cached surfaces (e.g. when reusing the Vulkan renderer across state load).
+    void ResetForStateLoad();
 
     /// A draw is getting ready, into the target the draw before it went into or another. Should
     /// that end the pass that is open (a texture to bring up, a copy to make), a draw into the
@@ -216,76 +221,9 @@ private:
     u32 pass_draws{};
     std::function<void()> before_pass_ends;
 
-    /// Depth and stencil that nobody reads. A GPU that renders in tiles writes the depth of
-    /// every tile of a pass back to memory as the pass ends, a copy of all of it, and games
-    /// that clear their depth before each scene never read it again (two screens drawn into
-    /// one target with one depth buffer: Monster Hunter 4 Ultimate stores 34 MB of depth a
-    /// frame at seven times the resolution that the next clear overwrites). Whether to store
-    /// is said as a pass begins, when nobody knows what follows, so it is a prediction: where
-    /// the last passes over the same area of the same image all left depth that was cleared
-    /// or overwritten before anything read it, the next one does not store its own. What
-    /// keeps that from going wrong where it can be known: the commands of such a pass are
-    /// held back (Scheduler::BeginHolding) and its beginning is recorded when it ends, by
-    /// which time it is known whether the pass ends only to go on (the draw that ends it goes
-    /// into the same target, the pass begins anew for a wider area, the pass that follows at
-    /// once loads the same depth image, or what ends it is something a draw needed before it
-    /// could begin, a texture brought up, and that draw's target has the same depth buffer)
-    /// or something read the depth meanwhile (a list's result that is kept says so before
-    /// its copies end the pass); then it stores. And where
-    /// the game turns to another target, such a pass is not ended but put aside
-    /// (SuspendedPass), which leaves the question open until it goes on, a pass begins on what
-    /// it draws to, or something else is recorded. A pass that ends because a draw into another
-    /// target samples what it drew stores as well: the game is still at work on the picture.
-    /// What is left is a game that comes back to read depth after something else was recorded
-    /// (a copy, a transfer, the end of a list), where it did not the frames before: it gets
-    /// depth of an earlier frame once, the miss is noted with what ended the pass, nothing of
-    /// that image is left out again for about a minute, and after a second miss never. Read
-    /// means read: by a copy, a blit or a read back that covers it, or by a draw that tests
-    /// against it in a pass that loaded it (a pass that loads depth and only writes it, or
-    /// has it attached and leaves it alone, has read nothing).
-    struct DepthPass {
-        vk::Rect2D area{};
-        /// How many of them in a row left depth that nobody read
-        u8 unread{};
-    };
-    /// What a pass left in a part of the image that has been neither read nor overwritten yet
-    struct DepthLeft {
-        vk::Rect2D rect{};
-        /// Which of the image's passes, or -1 for one that is not followed
-        s8 pass{-1};
-        /// It was not stored
-        bool dropped{};
-        /// What ended the pass, for the log of a miss
-        const char* ended_by{};
-    };
-    struct DepthUse {
-        std::array<DepthPass, 4> passes{};
-        u32 num_passes{};
-        boost::container::static_vector<DepthLeft, 8> left;
-        /// No store is left out before this many passes were begun in all (after a miss)
-        u64 trusted_from{};
-        /// How often depth of this image that was left unstored was read: after the second time
-        /// none is left out any more
-        u8 misses{};
-    };
-    /// (About a second of a game's frames: what a scene does for less than that says little)
-    static constexpr u8 DEPTH_UNREAD_TO_TRUST = 60;
-    /// (About a minute of a game that draws a thousand passes a second)
-    static constexpr u64 DEPTH_PASSES_AFTER_MISS = 60000;
-    std::unordered_map<u64, DepthUse> depth_uses;
+    /// Depth-store elision predictor (vk_render_pass_policy.h).
+    DepthStorePolicy depth_store_policy;
     u64 passes_begun{};
-    /// A pass begins with this depth image over this area, loading it or not: what earlier
-    /// passes left there is read or gone. Returns which of the image's passes this one is, or
-    /// -1 if it is not followed.
-    s32 NoteDepthPassBegins(vk::Image depth, const vk::Rect2D& area, bool loads);
-    void NoteDepthPassEnded(vk::Image depth, s32 index, const vk::Rect2D& area, bool stored,
-                            const char* ended_by);
-    /// by: who reads it, for the log (a pass that loads it, something that is not a pass, or
-    /// nobody yet: what a pass left can be followed no further and is taken for read)
-    void ReadDepthLeft(DepthUse& use, const DepthLeft& left, const char* by);
-    /// The image is cleared within `area` otherwise than by a pass that begins with the clear:
-    /// what passes left there is gone unread
-    void NoteDepthCleared(vk::Image image, const vk::Rect2D& area);
     /// A draw of the pass that is open tests against depth or stencil within `where`: what the
     /// pass loaded there that had been left unstored is read now (a miss)
     void DepthTested(const vk::Rect2D& where);
@@ -383,36 +321,8 @@ private:
     /// Ends the pass that is open and then the one that was put aside, in the stream after it
     void ReleaseSuspended(const char* why);
 
-    /// What is known of a target whose pass was left for a draw into another target: when (in
-    /// passes begun), when a pass on it was last seen to go on after that (begun by loading
-    /// its colour with nothing but draws recorded since it was left, or gone on with after being
-    /// put aside), and how often in a row a pass put aside for it was ended without going on,
-    /// after three of which it is left alone for a while. A target is known by its surfaces,
-    /// not by its framebuffer: a surface that changes images (one that hands its image over to
-    /// whoever shows the picture) has a framebuffer for each.
-    struct ComesBack {
-        u64 target{};
-        bool left{};
-        /// passes_begun and other_work when it was left
-        u64 left_at{};
-        u64 left_work{};
-        /// passes_begun + 1 when a pass on it was last seen to go on, or 0
-        u64 came_back_at{};
-        u64 blocked_until{};
-        u8 failures{};
-    };
-    static constexpr u64 COMES_BACK_WITHIN = 64;
-    static constexpr u64 COMES_BACK_FOR = 2000;
-    static constexpr u64 COMES_BACK_BLOCKED_FOR = 4000;
-    std::array<ComesBack, 16> comes_back{};
-    u32 comes_back_next{};
-    /// Counts the times something that is not a draw was recorded (EndRendering)
-    u64 other_work{};
-    ComesBack* ComesBackEntry(u64 target, bool make);
-    void NotePassLeft(u64 target);
-    void NotePassBeginsLoading(u64 target);
-    void NotePassWentOn(u64 target, bool went_on);
-    bool ComesBackTo(u64 target);
+    /// Pass-suspension ("comes back") predictor (vk_render_pass_policy.h).
+    PassSuspendPolicy suspend_policy;
 };
 
 } // namespace Vulkan

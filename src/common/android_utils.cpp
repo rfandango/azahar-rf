@@ -3,6 +3,7 @@
 // Refer to the misc/licenses/gplv2.txt file included.
 
 #ifdef ANDROID
+#include <cstdlib>
 #include <boost/algorithm/string/replace.hpp>
 #include <boost/uuid/uuid_generators.hpp>
 #include <boost/uuid/uuid_io.hpp>
@@ -161,6 +162,12 @@ std::vector<std::string> GetFilesName(const std::string& filepath) {
 
 std::optional<std::string> GetUserDirectory() {
     if (get_user_directory == nullptr) {
+        if (native_library == nullptr) {
+            if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0') {
+                return std::string{home};
+            }
+            return std::nullopt;
+        }
         throw std::runtime_error(
             "Unable to locate user directory: Function with ID 'get_user_directory' is missing");
     }
@@ -190,6 +197,10 @@ std::optional<std::string> GetUserDirectory() {
 
 std::string GetBuildFlavor() {
     if (get_build_flavor == nullptr) {
+        if (native_library == nullptr) {
+            // Standalone arm64 test binary running from the device shell without a JVM
+            return AndroidBuildFlavors::VANILLA;
+        }
         throw std::runtime_error(
             "Unable get build flavor: Function with ID 'get_build_flavor' is missing");
     }

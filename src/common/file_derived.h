@@ -50,6 +50,9 @@ public:
     bool Flush() override {
         return false;
     }
+    bool Sync() override {
+        return false;
+    }
     void Clear() override {}
     const std::string& Filename() const override {
         return empty;

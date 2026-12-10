@@ -149,6 +149,7 @@ BinaryMessage AACDecoder::Decode(const BinaryMessage& request) {
             LOG_ERROR(Audio_DSP, "Got out of bounds dst_addr_ch{} {:08x}", ch, dst);
             return response;
         }
+        memory.InvalidatePhysicalRegion(dst, static_cast<u32>(byte_size));
         std::memcpy(memory.GetFCRAMPointer(dst - Memory::FCRAM_PADDR), out_streams[ch].data(),
                     byte_size);
     }

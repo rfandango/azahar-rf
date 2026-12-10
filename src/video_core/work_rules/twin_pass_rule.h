@@ -47,14 +47,21 @@ namespace VideoCore {
  * buffer taken whole as a texture, which is how the game shrinks it for its glow, has the kept
  * image's last 112 rows in it.) Off with KeepSceneCopy.
  *
- * Votes Redundant. Off with KeepSecondScenePass; ExplainScenePasses has it say why a draw of
- * a second pass was no twin.
+ * Votes Redundant, though the picture is not quite the same for it: so its check
+ * (RuleVerify::Apart) gives no verdict. Now and then, where the second pass would be left out,
+ * it and the blending are drawn after all, and how far the image they give is from the first
+ * pass's alone is written to the log.
+ *
+ * Off with KeepSecondScenePass; ExplainScenePasses has it say why a draw of a second pass was
+ * no twin.
  */
 class TwinPassRule final : public WorkRule {
 public:
-    /// `copy` carries out at once what a draw that copies pixels would have done
-    explicit TwinPassRule(std::function<void(const DrawPixelCopy&)> copy)
-        : host_copy{std::move(copy)} {}
+    /// `copy` carries out at once what a draw that copies pixels would have done. `verify`:
+    /// who measures now and then what leaving the second pass out changes (none: never)
+    explicit TwinPassRule(std::function<void(const DrawPixelCopy&)> copy,
+                          RuleVerify* verify_ = nullptr)
+        : host_copy{std::move(copy)}, verify{verify_} {}
 
     const char* Name() const override {
         return "scene drawn twice";
@@ -80,9 +87,13 @@ private:
         /// The second run to the target is under way
         Second,
     };
+    /// Minimum draws in a twin pass (MH4U 2x AA sub-passes have ~50-200 draws; ignores tiny quads).
     static constexpr u32 MIN_DRAWS = 4;
+    /// Cap on draws recorded per twin pass to bound memory and comparison cost.
     static constexpr u32 MAX_DRAWS = 1024;
+    /// Consecutive matching frames required before omitting the second twin pass.
     static constexpr u32 FRAMES_ALIKE = 4;
+    /// Max float uniforms allowed to shift slightly between twin AA passes (camera jitter / matrix).
     static constexpr u32 MAX_DIFFERING = 12;
     /// How far a float uniform may be off, as a share of the largest value in the registers
     /// around it (the rows of its matrix)
@@ -120,6 +131,8 @@ private:
     /// image it has bytes of are copied where the game has it from then on
     void NoteRead(PAddr from, PAddr to, const std::string& by);
     void WatchTextures(DrawFacts& facts);
+    /// The blending of a frame that was drawn to be measured has been drawn: measured now
+    void MeasureApart();
 
     Phase phase{};
     /// The colour buffer of the run of draws under way, and how many it has
@@ -153,6 +166,12 @@ private:
     float largest_shift{};
 
     std::function<void(const DrawPixelCopy&)> host_copy;
+    /// The check (see the constructor); whether this frame's second pass and blending are
+    /// drawn for it; whether the blending has been voted on, so that the two images are there
+    /// to be measured at the next thing the rule is told of
+    RuleVerify* verify{};
+    bool verifying{};
+    bool apart_pending{};
     /// The copy between the passes as the game last had it (where the first image is kept, as
     /// memory), and in how many frames in a row it was that. Of its rows of tiles, a bit each:
     /// those something other than the blending read; those put off for now, while they can

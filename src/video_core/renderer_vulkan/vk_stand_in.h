@@ -11,52 +11,12 @@
 
 #include "common/common_types.h"
 #include "common/thread_worker.h"
-#include "common/vector_math.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
-#include "video_core/shader/generator/pica_fs_config.h"
-#include "video_core/shader/generator/shader_uniforms.h"
+#include "video_core/renderer_vulkan/vk_stand_in_config.h"
 
 namespace Vulkan {
 
 class Instance;
-
-/// One combiner stage as the stand-in fragment shader reads it (Stage in
-/// host_shaders/vulkan_stand_in.frag, where the members are described)
-struct StandInStage {
-    Common::Vec4i red;
-    Common::Vec4i green;
-    Common::Vec4i blue;
-    Common::Vec4i alpha;
-    Common::Vec4f color_sign;
-    Common::Vec4f color_add;
-    Common::Vec4f alpha_sign;
-    Common::Vec4f alpha_add;
-};
-static_assert(sizeof(StandInStage) == 128);
-
-/// What a generated fragment shader has built in, as the stand-in reads it from the uniform
-/// block (the si_ members of fs_data in host_shaders/vulkan_stand_in.frag)
-struct StandInConfig {
-    Common::Vec4i frame;
-    std::array<Common::Vec4i, 3> units;
-    Common::Vec4i lighting;
-    Common::Vec4i shadow;
-    std::array<Common::Vec4i, 7> luts;
-    std::array<Common::Vec4f, 7> lut_values;
-    std::array<Common::Vec4i, 8> lights;
-    Common::Vec4i stage_count;
-    std::array<StandInStage, 6> stages;
-};
-static_assert(sizeof(StandInConfig) == 1232);
-
-/// The fragment stage's uniform block of a draw that is drawn with the stand-in
-struct StandInUniformData {
-    Pica::Shader::Generator::FSUniformData fs;
-    StandInConfig config;
-};
-static_assert(offsetof(StandInUniformData, config) ==
-              sizeof(Pica::Shader::Generator::FSUniformData));
-static_assert(sizeof(StandInUniformData) < 16384);
 
 /**
  * The fragment shader a draw is drawn with while its own is being compiled: an option
@@ -78,14 +38,19 @@ static_assert(sizeof(StandInUniformData) < 16384);
  */
 class StandIn {
 public:
-    explicit StandIn(const Instance& instance);
+    explicit StandIn(const Instance& instance, bool fast_mode = false);
     ~StandIn();
 
-    /// Texture unit 0 as a 2D texture, a shadow map or a cube map, each with the depth left to
-    /// the rasterizer or set by the shader, and each of those with lighting and without
-    /// (STAND_IN_PLAIN_VARIANTS); and the three kinds of unit 0 again for a draw that renders a
-    /// shadow map
-    static constexpr u32 NUM_VARIANTS = STAND_IN_PLAIN_VARIANTS + 3;
+    /// True when using fast-lit + direct hardware texture sampling for non-FSR GPUs (keeps full
+    /// 6-stage PICA TEV accuracy while halving registers and cutting texture stalls ~5x).
+    [[nodiscard]] bool IsFast() const noexcept {
+        return fast_mode;
+    }
+
+    /// Hot plain variants (0..11), procedural texture and custom normal variants (12..16),
+    /// shadow-map target variants (17..19), own-pixel subpass variants (20..21), and min/max
+    /// blend emulation variants (22..25) — see STAND_IN_* in vk_graphics_pipeline.h.
+    static constexpr u32 NUM_VARIANTS = STAND_IN_TOTAL_VARIANTS;
 
     /// Fills in what the stand-in reads for a draw whose own shader would be made from `fs`
     /// (with everything the renderer adds to it, and the profile applied), and says which of the
@@ -117,6 +82,7 @@ public:
 
 private:
     const Instance& instance;
+    const bool fast_mode;
     /// What the driver made of the shaders, apart from the caches of the titles
     /// (SetStandInDriverCache): from a file for this driver and this shader text, so that the
     /// shaders are there at once in every title and not compiled again for each

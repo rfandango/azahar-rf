@@ -41,8 +41,7 @@ FragmentModule::~FragmentModule() = default;
 void FragmentModule::Generate() {
     AddLabel(OpLabel());
 
-    legacy_rounding =
-        (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyStageRounding) != 0;
+    legacy_rounding = false;
     relaxed = half_combiners;
     rounded_primary_color = Byteround(OpLoad(vec_ids.Get(4), primary_color_id), 4);
     relaxed = false;

@@ -481,11 +481,7 @@ TextureRuntime::TextureRuntime(const Instance& instance, Scheduler& scheduler,
                       vk::BufferUsageFlagBits::eTransferDst |
                           vk::BufferUsageFlagBits::eStorageBuffer,
                       DOWNLOAD_BUFFER_SIZE, BufferType::Download},
-      num_swapchain_images{num_swapchain_images_},
-      etc_block_traits{(Common::TraceMarkers::Experiments4() &
-                        Common::TraceMarkers::LegacyEtcTextures) == 0
-                           ? instance.GetEtcBlockTraits()
-                           : nullptr} {}
+      num_swapchain_images{num_swapchain_images_}, etc_block_traits{instance.GetEtcBlockTraits()} {}
 
 TextureRuntime::~TextureRuntime() = default;
 
@@ -1324,8 +1320,7 @@ void TextureRuntime::CarryOutHeldBlits(u64 serial) {
 
 std::optional<TextureRuntime::ShownSource> TextureRuntime::ShownThroughBlit(
     const Surface& surface, const Common::Rectangle<u32>& rect) const {
-    if (pending_blits.empty() ||
-        (Common::TraceMarkers::Experiments5() & Common::TraceMarkers::LegacyDisplayCopies) != 0) {
+    if (pending_blits.empty()) {
         return std::nullopt;
     }
     const PendingBlit* const into = FindBlitInto(surface.SerialIfAny());
@@ -1577,8 +1572,7 @@ void TextureRuntime::NoteSurfaceRemoved(Surface& surface) {
 }
 
 bool TextureRuntime::MayTakeOverNow(const Surface& surface) const {
-    if ((Common::TraceMarkers::Experiments4() & Common::TraceMarkers::LegacySurfaceReuse) != 0 ||
-        surface.type == VideoCore::SurfaceType::Texture || surface.IsCustom()) {
+    if (surface.type == VideoCore::SurfaceType::Texture || surface.IsCustom()) {
         return false;
     }
     const u64 serial = surface.SerialIfAny();
@@ -1819,8 +1813,7 @@ bool TextureRuntime::BlitTextures(Surface& source, Surface& dest,
         dest.sample_count == 1 && blit.src_level == 0 && blit.dst_level == 0 &&
         blit.src_layer == 0 && blit.dst_layer == 0 &&
         source.Aspect() == vk::ImageAspectFlagBits::eColor &&
-        dest.Aspect() == vk::ImageAspectFlagBits::eColor &&
-        (Common::TraceMarkers::Experiments3() & Common::TraceMarkers::LegacyTransfers) == 0;
+        dest.Aspect() == vk::ImageAspectFlagBits::eColor;
     if (plain && (whole || HasPendingBlits())) {
         PendingBlit entry{
             .dst_serial = dest.Serial(),
@@ -2032,8 +2025,7 @@ Surface::Surface(TextureRuntime& runtime_, const VideoCore::SurfaceParams& param
     const bool is_mutable =
         traits.native == vk::Format::eR8G8B8A8Unorm &&
         (True(flags & VideoCore::SurfaceFlagBits::ShadowSource) ||
-         had_need == TextureRuntime::StorageNeed::R32View ||
-         (Common::TraceMarkers::Experiments() & Common::TraceMarkers::LegacyStorageUsage) != 0);
+         had_need == TextureRuntime::StorageNeed::R32View);
     const bool is_written_as_storage = had_need == TextureRuntime::StorageNeed::Writes;
 
     const vk::Format format = traits.native;
@@ -2804,8 +2796,7 @@ bool Surface::NoteOverwritten(const Common::Rectangle<u32>& rect) {
 }
 
 bool Surface::HandOver(const Common::Rectangle<u32>& rect) {
-    if (serial.value == 0 || !CanSwapForOverwrite() ||
-        (Common::TraceMarkers::Experiments5() & Common::TraceMarkers::LegacyDisplayCopies) != 0) {
+    if (serial.value == 0 || !CanSwapForOverwrite()) {
         return false;
     }
     const u64 waiting = runtime.PixelsOfBlitsReading(serial.value);

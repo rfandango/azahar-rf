@@ -125,6 +125,7 @@ void LogSettings() {
     log_setting("Renderer_TextureSampling",
                 GetTextureSamplingName(values.texture_sampling.GetValue()));
     log_setting("Mods_FpsMod", values.fps_mod.GetValue());
+    log_setting("Mods_ExternalMods", values.external_mods.GetValue());
     log_setting("Renderer_DelayGameRenderThreadUs", values.delay_game_render_thread_us.GetValue());
     log_setting("Renderer_Simulate3DSGPUTimings", values.simulate_3ds_gpu_timings.GetValue());
     log_setting("Renderer_DisableRightEyeRender", values.disable_right_eye_render.GetValue());
@@ -283,10 +284,24 @@ void RestoreGlobalState(bool is_powered_on) {
 /// Gets the graphics API that should be used; not necessarily one set in settings
 Settings::GraphicsAPI GetWorkingGraphicsAPI() {
     auto graphics_api = Settings::values.graphics_api.GetValue();
-#if defined(ANDROID) && !defined(HAVE_LIBRETRO)
+#if defined(ANDROID) && !defined(HAVE_LIBRETRO) && defined(ENABLE_OPENGL)
     if (AndroidUtils::IsUsingAngleForOpenGL()) {
         graphics_api = Settings::GraphicsAPI::Vulkan;
     }
+#endif
+#if defined(ENABLE_VULKAN)
+    // What is set to a renderer this build is made without runs with Vulkan: a setting of
+    // OpenGL kept from an earlier build, in a build that has no OpenGL renderer
+#if !defined(ENABLE_OPENGL)
+    if (graphics_api == Settings::GraphicsAPI::OpenGL) {
+        graphics_api = Settings::GraphicsAPI::Vulkan;
+    }
+#endif
+#if !defined(ENABLE_SOFTWARE_RENDERER)
+    if (graphics_api == Settings::GraphicsAPI::Software) {
+        graphics_api = Settings::GraphicsAPI::Vulkan;
+    }
+#endif
 #endif
     return graphics_api;
 }

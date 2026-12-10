@@ -228,6 +228,8 @@ struct GPU::Impl {
     std::atomic<u64> told_short_ns{};
     std::atomic<u32> told_late{};
     std::atomic<u32> decoder_commands{};
+    /// Queued GPU commands whose decode-time Execute() returned an error (plan E4).
+    std::atomic<u32> decoder_errors{};
     u32 report_vblanks{};
 
     explicit Impl(Core::System& system, Frontend::EmuWindow& emu_window,

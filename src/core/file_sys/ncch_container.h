@@ -323,12 +323,28 @@ public:
      */
     Loader::ResultStatus ReadExtdataId(u64& extdata_id);
 
+    struct CodePatchInfo {
+        bool applied = false;
+        bool used_bps = false;
+        std::vector<std::pair<u32, u32>> ips_stretches;
+        std::vector<std::string> applied_names;
+    };
+
     /**
-     * Apply a patch for .code (if it exists).
+     * Apply patch(es) for .code (if any exist).
      * This should only be called after allocating .bss.
      * @return ResultStatus success if a patch was applied, ErrorNotUsed if no patch was found
      */
-    Loader::ResultStatus ApplyCodePatch(std::vector<u8>& code) const;
+    Loader::ResultStatus ApplyCodePatch(std::vector<u8>& code,
+                                        CodePatchInfo* info = nullptr) const;
+
+    bool HasExHeaderOverride() const {
+        return has_exheader_override;
+    }
+
+    bool HasCodeOverride() const {
+        return has_code_override;
+    }
 
     /**
      * Checks whether the NCCH container contains an ExeFS
@@ -377,6 +393,8 @@ private:
     bool has_exheader = false;
     bool has_exefs = false;
     bool has_romfs = false;
+    bool has_exheader_override = false;
+    bool has_code_override = false;
 
     bool is_ncsd = false;
     bool is_proto = false;

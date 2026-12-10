@@ -312,7 +312,6 @@ object NativeLibrary {
 
     external fun nativeFileExists(path: String): Boolean
 
-    external fun deleteOpenGLShaderCache(titleId: Long)
     external fun deleteVulkanShaderCache(titleId: Long)
 
     external fun addDefaultSetting(key: String, value: String)
@@ -722,6 +721,10 @@ object NativeLibrary {
     const val QUICKSAVE_SLOT = 0
 
     external fun getSavestateInfo(): Array<SaveStateInfo>?
+
+    external fun getSavestateInfoForTitle(titleId: Long): Array<SaveStateInfo>?
+
+    external fun setStartupLoadStateSlot(slot: Int)
 
     external fun saveState(slot: Int)
 

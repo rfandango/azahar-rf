@@ -36,7 +36,6 @@ import org.citra.citra_emu.features.input.GamepadHelper
 import org.citra.citra_emu.features.settings.model.BooleanSetting
 import org.citra.citra_emu.features.settings.model.CitraSettings
 import org.citra.citra_emu.features.settings.model.FloatSetting
-import org.citra.citra_emu.features.settings.model.GraphicsAPI
 import org.citra.citra_emu.features.settings.model.InputMappingSetting
 import org.citra.citra_emu.features.settings.model.IntListSetting
 import org.citra.citra_emu.features.settings.model.IntSetting
@@ -57,7 +56,6 @@ import org.citra.citra_emu.features.settings.utils.SettingsFile
 import org.citra.citra_emu.fragments.ResetSettingsDialogFragment
 import org.citra.citra_emu.utils.BirthdayMonth
 import org.citra.citra_emu.utils.BuildUtil
-import org.citra.citra_emu.utils.GraphicsUtil
 import org.citra.citra_emu.utils.Log
 import org.citra.citra_emu.utils.ShaderPack
 import org.citra.citra_emu.utils.SystemSaveGame
@@ -934,9 +932,7 @@ class SettingsFragmentPresenter(
 
     /** Whether RetroArch presets can be drawn with these settings and this build */
     private fun shaderPresetsUsable(): Boolean =
-        NativeLibrary.isShaderPresetSupported() &&
-            editingSettings.get(IntSetting.GRAPHICS_API) == GraphicsAPI.VULKAN.int &&
-            !stereoscopyOn()
+        NativeLibrary.isShaderPresetSupported() && !stereoscopyOn()
 
     private fun isNoShader(name: String) = name.isEmpty() || name.endsWith("(builtin)")
 
@@ -948,9 +944,6 @@ class SettingsFragmentPresenter(
             val name = activity.getString(R.string.shader_folder_retroarch) + "/" +
                 preset.removeSuffix(".slangp")
             return when {
-                editingSettings.get(IntSetting.GRAPHICS_API) != GraphicsAPI.VULKAN.int ->
-                    activity.getString(R.string.shader_preset_vulkan_only, name)
-
                 stereoscopyOn() -> activity.getString(R.string.shader_preset_3d_off_only, name)
                 else -> name
             }
@@ -1135,20 +1128,6 @@ class SettingsFragmentPresenter(
         sl.apply {
             add(HeaderSetting(R.string.renderer))
             add(
-                SingleChoiceSetting(
-                    editingSettings,
-                    IntSetting.GRAPHICS_API,
-                    R.string.graphics_api,
-                    0,
-                    R.array.graphicsApiNames,
-                    R.array.graphicsApiValues,
-                    IntSetting.GRAPHICS_API.key,
-                    IntSetting.GRAPHICS_API.defaultValue,
-                    isEnabled = !GraphicsUtil.isUsingAngleForOpenGL(),
-                    disabledMessage = R.string.setting_disabled_description_angle
-                )
-            )
-            add(
                 SwitchSetting(
                     editingSettings,
                     BooleanSetting.SPIRV_SHADER_GEN,
@@ -1276,9 +1255,7 @@ class SettingsFragmentPresenter(
                     R.array.screenUpscalingNames,
                     R.array.screenUpscalingValues,
                     IntSetting.SCREEN_UPSCALING.key,
-                    IntSetting.SCREEN_UPSCALING.defaultValue,
-                    isEnabled =
-                        editingSettings.get(IntSetting.GRAPHICS_API) == GraphicsAPI.VULKAN.int
+                    IntSetting.SCREEN_UPSCALING.defaultValue
                 )
             )
             add(
@@ -1291,9 +1268,7 @@ class SettingsFragmentPresenter(
                     200,
                     "%",
                     IntSetting.SCREEN_UPSCALING_SHARPNESS.key,
-                    IntSetting.SCREEN_UPSCALING_SHARPNESS.defaultValue.toFloat(),
-                    isEnabled =
-                        editingSettings.get(IntSetting.GRAPHICS_API) == GraphicsAPI.VULKAN.int
+                    IntSetting.SCREEN_UPSCALING_SHARPNESS.defaultValue.toFloat()
                 )
             )
             add(
@@ -1303,9 +1278,7 @@ class SettingsFragmentPresenter(
                     R.string.screen_upscaling_bottom,
                     R.string.screen_upscaling_bottom_description,
                     BooleanSetting.SCREEN_UPSCALING_BOTTOM.key,
-                    BooleanSetting.SCREEN_UPSCALING_BOTTOM.defaultValue,
-                    isEnabled =
-                        editingSettings.get(IntSetting.GRAPHICS_API) == GraphicsAPI.VULKAN.int
+                    BooleanSetting.SCREEN_UPSCALING_BOTTOM.defaultValue
                 )
             )
             add(
@@ -1315,9 +1288,7 @@ class SettingsFragmentPresenter(
                     R.string.screen_supersampling,
                     R.string.screen_supersampling_description,
                     BooleanSetting.SCREEN_SUPERSAMPLING.key,
-                    BooleanSetting.SCREEN_SUPERSAMPLING.defaultValue,
-                    isEnabled =
-                        editingSettings.get(IntSetting.GRAPHICS_API) == GraphicsAPI.VULKAN.int
+                    BooleanSetting.SCREEN_SUPERSAMPLING.defaultValue
                 )
             )
             add(
@@ -1330,9 +1301,7 @@ class SettingsFragmentPresenter(
                     100,
                     "%",
                     IntSetting.OUTPUT_RESOLUTION.key,
-                    IntSetting.OUTPUT_RESOLUTION.defaultValue.toFloat(),
-                    isEnabled =
-                        editingSettings.get(IntSetting.GRAPHICS_API) == GraphicsAPI.VULKAN.int
+                    IntSetting.OUTPUT_RESOLUTION.defaultValue.toFloat()
                 )
             )
             add(
@@ -1679,9 +1648,7 @@ class SettingsFragmentPresenter(
                     R.string.wide_top_screen,
                     R.string.wide_top_screen_description,
                     BooleanSetting.WIDE_TOP_SCREEN.key,
-                    BooleanSetting.WIDE_TOP_SCREEN.defaultValue,
-                    isEnabled =
-                        editingSettings.get(IntSetting.GRAPHICS_API) == GraphicsAPI.VULKAN.int
+                    BooleanSetting.WIDE_TOP_SCREEN.defaultValue
                 )
             )
             add(

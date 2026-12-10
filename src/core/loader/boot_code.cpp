@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <mutex>
+#include <optional>
 #include <utility>
 #include <fmt/format.h>
 #include "common/logging/log.h"
@@ -57,6 +58,32 @@ std::size_t CountDiffering(const std::vector<u8>& a, const std::vector<u8>& b, s
         }
     }
     return count;
+}
+
+/// Where a value is in the game's memory, if it is mapped (and the pointer to it is)
+std::optional<VAddr> Locate(Memory::MemorySystem& memory, const Kernel::Process& process,
+                            const FileSys::BundledMods::Place& place) {
+    if (!memory.IsValidVirtualAddress(process, place.address)) {
+        return std::nullopt;
+    }
+    if (!place.through_pointer) {
+        return place.address;
+    }
+    u32 pointer = 0;
+    memory.ReadBlock(process, place.address, &pointer, sizeof(pointer));
+    const VAddr address = pointer + place.offset;
+    if (pointer == 0 || !memory.IsValidVirtualAddress(process, address) ||
+        !memory.IsValidVirtualAddress(process, address + place.size - 1)) {
+        return std::nullopt;
+    }
+    return address;
+}
+
+u32 ReadValue(Memory::MemorySystem& memory, const Kernel::Process& process, VAddr address,
+              u32 size) {
+    u32 value = 0;
+    memory.ReadBlock(process, address, &value, size);
+    return value;
 }
 
 void Refuse(const std::string& why) {
@@ -305,6 +332,43 @@ void Restore(Core::System& system) {
         rewritten.emplace_back(data.addr + kept.own_data_size, static_cast<u32>(own.size()));
     }
 
+    // Values of the game's that a mod keeps otherwise than the game, where the game sets them once
+    // (at boot, or as a scene begins) and the code above is not run again for them: as the
+    // state's boot left them, its mods' or the game's own (Fire Emblem: Awakening stayed at 60
+    // frames a second with its 120 FPS mod after a state saved without it: the scene's VBlanks a
+    // frame were the game's 2). Its mods are told by the code its boot made.
+    std::size_t values_changed = 0;
+    for (const auto& change : FileSys::BundledMods::StateValueChanges(state.memory)) {
+        const auto address = Locate(memory, *process, change.place);
+        if (!address) {
+            continue;
+        }
+        const bool holds = std::all_of(change.when.begin(), change.when.end(), [&](const auto& c) {
+            const auto at = Locate(memory, *process, c.place);
+            return at && (ReadValue(memory, *process, *at, c.place.size) == c.value) == c.equal;
+        });
+        if (!holds) {
+            continue;
+        }
+        const u32 value = ReadValue(memory, *process, *address, change.place.size);
+        if (change.absolute) {
+            // The scene's own (see FileSys::BundledMods::ValueChange)
+            if (value == change.to) {
+                LOG_INFO(Loader, "Save state: {}: {:08X} is {:X} already, as this scene has it",
+                         change.mod, *address, value);
+                continue;
+            }
+        } else if (std::find(change.from.begin(), change.from.end(), value) == change.from.end()) {
+            LOG_INFO(Loader, "Save state: {} {}: {:08X} left at {:X}, which it does not keep",
+                     change.mod, change.put_in ? "put in" : "taken out", *address, value);
+            continue;
+        }
+        memory.WriteBlock(*process, *address, &change.to, change.place.size);
+        values_changed++;
+        LOG_INFO(Loader, "Save state: {} {}: {:08X} from {:X} to {:X}", change.mod,
+                 change.put_in ? "put in" : "taken out", *address, value, change.to);
+    }
+
     // The process's code set as this boot's, for states saved from here on
     const std::size_t total = std::max(kept.made.size(), state.memory.size());
     state.memory.resize(total, 0);
@@ -323,7 +387,7 @@ void Restore(Core::System& system) {
                        : fmt::format("; {} bytes of code in {} places outside the patch that the "
                                      "game wrote itself are left as they are (the first at{})",
                                      own_bytes, own_places, own_where);
-    if (rewritten_bytes == 0 && data_bytes == 0 && mapped == 0) {
+    if (rewritten_bytes == 0 && data_bytes == 0 && mapped == 0 && values_changed == 0) {
         LOG_INFO(Loader, "Save state: the game's code is this boot's ({}){}",
                  kept.patch.empty() ? "no patch" : kept.patch, own_note);
         return;

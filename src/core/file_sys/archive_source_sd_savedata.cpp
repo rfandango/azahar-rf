@@ -8,6 +8,7 @@
 #include "common/logging/log.h"
 #include "core/file_sys/archive_artic.h"
 #include "core/file_sys/archive_source_sd_savedata.h"
+#include "core/file_sys/disk_archive.h"
 #include "core/file_sys/errors.h"
 #include "core/file_sys/savedata_archive.h"
 #include "core/hle/service/fs/archive.h"
@@ -87,14 +88,27 @@ Result ArchiveSource_SDSaveData::Format(u64 program_id,
         FileUtil::DeleteDirRecursively(concrete_mount_point);
         FileUtil::CreateFullPath(concrete_mount_point);
 
-        // Write the format metadata
-        std::string metadata_path = GetSaveDataMetadataPath(mount_point, program_id);
-        FileUtil::IOFile file(metadata_path, "wb");
-
-        if (file.IsOpen()) {
-            file.WriteBytes(&format_info, sizeof(format_info));
-            return ResultSuccess;
+        // Write the format metadata atomically
+        const std::string metadata_path = GetSaveDataMetadataPath(mount_point, program_id);
+        const bool use_tmp = FileUtil::CanAtomicRename();
+        const std::string write_path =
+            use_tmp ? (metadata_path + ".azahar_tmp") : metadata_path;
+        FileUtil::IOFile file(write_path, "wb");
+        if (!file.IsOpen() || file.WriteBytes(&format_info, sizeof(format_info)) != sizeof(format_info) ||
+            !file.Sync() || !file.Close()) {
+            file.Close();
+            if (use_tmp) {
+                FileUtil::Delete(write_path);
+            }
+            LOG_ERROR(Service_FS, "Failed to write format metadata {}", metadata_path);
+            return ResultInsufficientSpace;
         }
+        if (use_tmp && !FileUtil::Rename(write_path, metadata_path)) {
+            FileUtil::Delete(write_path);
+            LOG_ERROR(Service_FS, "Failed to commit format metadata {}", metadata_path);
+            return ResultInsufficientSpace;
+        }
+        FileUtil::SyncDirectory(std::string(FileUtil::GetParentPath(metadata_path)));
         return ResultSuccess;
     }
 }

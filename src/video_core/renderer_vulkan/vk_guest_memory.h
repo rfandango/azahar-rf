@@ -14,6 +14,7 @@
 #include <vector>
 #include "common/common_types.h"
 #include "video_core/renderer_vulkan/vk_common.h"
+#include "video_core/renderer_vulkan/vk_in_place_policy.h"
 
 namespace Vulkan {
 
@@ -75,114 +76,6 @@ private:
     vk::UniqueDeviceMemory memory;
     vk::UniqueBuffer buffer;
     bool coherent{true};
-};
-
-/**
- * Which vertex and index data a draw may take from GuestMemory, in place, and which it has to
- * copy as it is when the draw is issued.
- *
- * Nearly all of that data is models the game loads once (measured: 97.5% to 100% of the bytes
- * of a frame), the rest it writes anew every frame, and the host GPU reads when it gets to a
- * draw, by which time the game may have written the next frame's data: that flickers. So this
- * knows the emulated memory page by page, the way the cache of textures does:
- *
- * - A page a draw takes data from is watched: the emulation announces what it writes there
- *   (the rasterizer's InvalidateRegion), and while it is watched the data is still copied.
- *   Where the recompiled code reaches memory through the host's own address translation it
- *   still reads a watched page directly; elsewhere its reads go the long way as well.
- * - After CALM_FRAMES frames of use without a write the page is read in place. At that moment
- *   `settle` is called for it: where the GPU does not see through the processor's cache, that
- *   is when the cache's part of the page is written out. Once is enough, as from then on a
- *   write ends the reading in place before it happens.
- * - A write to a watched page ends that: its data is copied again, for a time that doubles
- *   with every such end, before it is tried anew. If a draw that is not through the GPU yet
- *   reads the page in place, the write has to wait for it first: OnWrite says for what.
- * - A page the game keeps reading is given up as well: while watched, each of its reads goes
- *   the long way.
- *
- * A stretch of data is read in place only if all of its pages are.
- */
-class InPlaceData {
-public:
-    /// Has a stretch of emulated memory watched or no longer, see
-    /// Memory::MemorySystem::RasterizerMarkRegionWatched
-    using Mark = std::function<void(PAddr addr, u32 size, bool watch)>;
-    /// Called for a page that is read in place from now on. May be empty.
-    using Settle = std::function<void(PAddr addr, u32 size)>;
-
-    InPlaceData(Mark mark, Settle settle, bool log);
-
-    /// Whether a draw whose commands go to the GPU under `tick` may read the `size` bytes at
-    /// `addr` in place
-    [[nodiscard]] bool Use(PAddr addr, u32 size, u64 tick);
-
-    /// The emulation is about to write the stretch. Returns the tick the GPU has to be done
-    /// with before it may, zero if there is nothing to wait for. `gpu_tick` is how far the
-    /// GPU is known to have come.
-    [[nodiscard]] u64 OnWrite(PAddr addr, u32 size, u64 gpu_tick);
-
-    /// The emulation reads the stretch the long way
-    void OnRead(PAddr addr, u32 size);
-
-    /// A write waited this long for the GPU
-    void NoteWait(std::chrono::nanoseconds duration) {
-        ++waits;
-        waited += duration;
-    }
-
-    /// Once a frame
-    void OnFrame();
-
-    /// Gives up every page and starts over, when the rasterizer's caches are dropped
-    void Reset();
-
-    /// Counts up whenever a page stops being read in place. While it stands still, nothing
-    /// that was read in place has been written: what was worked out from such data (the
-    /// range of a draw's indices) still holds.
-    [[nodiscard]] u64 Generation() const {
-        return generation;
-    }
-
-private:
-    enum class State : u8 {
-        Unknown, ///< Not drawn from yet
-        Trial,   ///< Watched; its data is copied until it has been left alone long enough
-        InPlace, ///< Watched; its data is read where it is
-        Copied,  ///< Written or read too often while watched: copied, tried anew later
-    };
-
-    struct Page {
-        u64 last_use{};    ///< Tick of the last draw that reads it in place
-        u32 frame{};       ///< Trial: the last frame it was drawn from
-        u32 retry{};       ///< Copied: the frame from which it is tried anew
-        u32 read_window{}; ///< The stretch of frames `reads` belongs to
-        u16 calm{};        ///< Trial: frames it was drawn from since it is watched
-        u16 reads{};
-        State state{State::Unknown};
-        u8 failures{}; ///< How often a trial or the use in place ended
-    };
-
-    /// The pages the stretch touches, first and last, as far as they are of a memory that
-    /// is kept track of
-    [[nodiscard]] std::optional<std::pair<u32, u32>> PagesOf(PAddr addr, u32 size) const;
-    [[nodiscard]] static PAddr AddressOf(u32 page);
-    void GiveUp(u32 index);
-
-    Mark mark;
-    Settle settle;
-    bool log;
-    std::vector<Page> pages;
-    u32 frame{};
-    u32 watched{};
-    u64 generation{1};
-    // Since the last line in the log
-    u32 report_frames{};
-    u32 begun{};
-    u32 promoted{};
-    u32 ended_by_write{};
-    u32 ended_by_read{};
-    u32 waits{};
-    std::chrono::nanoseconds waited{};
 };
 
 /**

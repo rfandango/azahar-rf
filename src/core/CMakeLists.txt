@@ -38,6 +38,7 @@ add_library(citra_core STATIC EXCLUDE_FROM_ALL
     core.h
     core_timing.cpp
     core_timing.h
+    heuristics/clock_governor_policy.h
     file_sys/archive_artic.cpp
     file_sys/archive_artic.h
     file_sys/archive_backend.cpp
@@ -486,6 +487,15 @@ add_library(citra_core STATIC EXCLUDE_FROM_ALL
     loader/smdh.h
     memory.cpp
     memory.h
+    memory/cell_marks.h
+    memory/gpu_guard.cpp
+    memory/gpu_guard.h
+    memory/gpu_wait_reason.h
+    memory/guard_policy.h
+    memory/guest_write.h
+    memory/late_writes.h
+    memory/page_address.h
+    memory/write_counts.h
     movie.cpp
     movie.h
     nus_download.cpp

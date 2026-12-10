@@ -60,6 +60,7 @@ typedef struct stat file_stat_t;
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <fcntl.h>
 #include <pwd.h>
 #include <unistd.h>
 typedef struct stat file_stat_t;
@@ -438,6 +439,48 @@ bool Rename(const std::string& srcFullPath, const std::string& destFullPath) {
     LOG_ERROR(Common_Filesystem, "failed {} --> {}: {}", srcFullPath, destFullPath,
               GetLastErrorMsg());
     return false;
+}
+
+bool CanAtomicRename() {
+#if defined(ANDROID) && !defined(HAVE_LIBRETRO_VFS)
+    return AndroidUtils::CanUseRawFS();
+#else
+    return true;
+#endif
+}
+
+bool SyncDirectory(const std::string& path) {
+#if defined(_WIN32) || defined(HAVE_LIBRETRO_VFS)
+    (void)path;
+    return true;
+#else
+    std::string native_path = path;
+#if defined(ANDROID)
+    if (!AndroidUtils::CanUseRawFS()) {
+        return true;
+    }
+    native_path = AndroidUtils::TranslateFilePath(path);
+#endif
+    if (native_path.empty()) {
+        return false;
+    }
+    int dir_fd = ::open(native_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir_fd < 0) {
+        return false;
+    }
+    int ret;
+    do {
+        ret = ::fsync(dir_fd);
+    } while (ret < 0 && errno == EINTR);
+    const int saved_errno = errno;
+    ::close(dir_fd);
+    if (ret < 0 && saved_errno != EINVAL && saved_errno != EROFS) {
+        LOG_ERROR(Common_Filesystem, "fsync directory {} failed: {}", native_path,
+                  strerror(saved_errno));
+        return false;
+    }
+    return true;
+#endif
 }
 
 bool Copy(const std::string& srcFilename, const std::string& destFilename) {
@@ -1448,6 +1491,36 @@ bool IOFile::Flush() {
     return m_good;
 }
 
+bool IOFile::Sync() {
+    if (!Flush()) {
+        return false;
+    }
+#if defined(HAVE_LIBRETRO_VFS)
+    return true;
+#elif defined(_WIN32)
+    if (_commit(_fileno(m_file)) != 0 && errno != EINVAL) {
+        m_good = false;
+        return false;
+    }
+    return true;
+#else
+    const int fd = GetFd();
+    if (fd < 0) {
+        return true;
+    }
+    int ret;
+    do {
+        ret = ::fsync(fd);
+    } while (ret < 0 && errno == EINTR);
+    if (ret < 0 && errno != EINVAL && errno != EROFS && errno != EBADF) {
+        LOG_ERROR(Common_Filesystem, "fsync failed on {}: {}", filename, strerror(errno));
+        m_good = false;
+        return false;
+    }
+    return true;
+#endif
+}
+
 std::size_t IOFile::ReadImpl(void* data, std::size_t length, std::size_t elem_size) {
     if (!IsOpen()) {
         m_good = false;
@@ -1462,7 +1535,7 @@ std::size_t IOFile::ReadImpl(void* data, std::size_t length, std::size_t elem_si
 
     std::size_t read = FREAD(data, elem_size, length, m_file);
     if (read != length) {
-        m_good = FERROR(m_file) != 0;
+        m_good = FERROR(m_file) == 0;
     }
     return read;
 }
@@ -1515,12 +1588,22 @@ std::size_t IOFile::ReadAtImpl(void* data, std::size_t byte_count, std::size_t o
     int64_t rv = FREAD(data, 1, byte_count, m_file);
     FSEEK(m_file, pos, RETRO_VFS_SEEK_POSITION_START);
     read = static_cast<std::size_t>(rv);
-#else
-    read = pread(fileno(m_file), data, byte_count, offset);
-#endif
     if (read != byte_count) {
-        m_good = FERROR(m_file) != 0;
+        m_good = FERROR(m_file) == 0;
     }
+#elif defined(_WIN32)
+    read = pread(fileno(m_file), data, byte_count, offset);
+    if (read == std::numeric_limits<std::size_t>::max()) {
+        m_good = false;
+    }
+#else
+    const ssize_t rv = pread(fileno(m_file), data, byte_count, offset);
+    if (rv < 0) {
+        m_good = false;
+        return std::numeric_limits<std::size_t>::max();
+    }
+    read = static_cast<std::size_t>(rv);
+#endif
 
     return read;
 }
@@ -1544,7 +1627,7 @@ std::size_t IOFile::WriteImpl(const void* data, std::size_t length, std::size_t 
     written = std::fwrite(data, elem_size, length, m_file);
 #endif
     if (written != length) {
-        m_good = FERROR(m_file) != 0;
+        m_good = false;
     }
     return written;
 }

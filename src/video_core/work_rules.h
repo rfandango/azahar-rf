@@ -64,6 +64,12 @@ struct RegsInternal;
  * Not one of these rules: the right-eye skip the emulator came with (RightEyeDisabler), which
  * goes by the order of command lists and transfers and drops whole lists. It is kept for
  * comparison only, behind a switch that turns FrameLiveness off when it turns that on.
+ *
+ * Nor is this all the work that is left out. A command list a game sends again unchanged is
+ * not drawn again either (PicaCore::ListRepeat, pica/list_repeat.cpp): that goes by whole
+ * lists and puts a kept image back, which is not a vote on a draw, so it is a component of
+ * its own. It tells this chain when it leaves a list out (OtherWork) and keeps its own
+ * figures (PicaCore::TakeListRepeatFigures).
  */
 namespace VideoCore {
 
@@ -195,6 +201,45 @@ struct TransferFacts {
 /// The game swapped the buffers of the top screen
 struct FrameFacts {
     const Pica::FramebufferConfig& top_screen;
+    /// Whether work for a second eye may be left out in the frames to come: the user's setting
+    /// ("Disable Right Eye Rendering", on unless the user turns it off). A rule that leaves
+    /// out work a game does for its second eye goes by this, also where its own reasoning
+    /// needs no such leave (RepeatedEyeRule, RepeatedRunRule: they leave the right eye its
+    /// image): the setting off is to mean that nothing of the kind is left out. The list of
+    /// titles that cannot do without a right eye is not part of it: that is for the rule that
+    /// leaves the right eye's image out altogether (FrameLiveness::SetAllowed).
+    bool second_eye_rules{true};
+};
+
+/**
+ * The check of a rule that leaves work out because its result is there already (a vote of
+ * Redundant). Such a rule goes by what it can compare, the registers and uniforms of the
+ * draws, and takes the rest to be the same; nothing tells it when that was wrong, and the
+ * picture is then wrong without a sign. So now and then, where it would leave a run of work
+ * out, it has the image kept that it says the run would only make again, carries the run out
+ * after all, and has the two held against each other.
+ *
+ * Only with the switch VerifyListRepeat, which a release build does not read: the work is
+ * done twice then, and reading the images back waits for the GPU.
+ */
+class RuleVerify {
+public:
+    /// Whether the rule that asks is to have a check made this time: now and then, and never
+    /// without the switch
+    virtual bool Due() = 0;
+    /// Keeps what the GPU has drawn in [start, end) of the emulated memory, as the console
+    /// would hold it there. False where it cannot.
+    virtual bool Keep(PAddr start, PAddr end) = 0;
+    /// Holds what is there now against what was kept and says whether they are different
+    /// images. `rule` is for the log and the counts.
+    virtual bool Differs(const char* rule, PAddr start, PAddr end) = 0;
+    /// For a rule that leaves something out knowing the picture is not quite the same for it
+    /// (TwinPassRule): how far apart what is at `copy.source` now (both passes blended) is from
+    /// what Keep(copy.source, ...) kept before the second pass, written to the log. No verdict.
+    virtual void Apart(const char* rule, const DrawPixelCopy& copy) = 0;
+
+protected:
+    ~RuleVerify() = default;
 };
 
 class WorkRule {

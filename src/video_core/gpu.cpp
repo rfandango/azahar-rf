@@ -13,6 +13,8 @@
 #include <utility>
 #include <vector>
 #include "common/archives.h"
+#include "common/checked.h"
+#include "common/checked.h"
 #include "common/hacks/hack_manager.h"
 #include "common/hitch_tracker.h"
 #include "common/microprofile.h"
@@ -26,7 +28,6 @@
 #include "core/hle/service/gsp/gsp_gpu.h"
 #include "core/hle/service/plgldr/plgldr.h"
 #include "core/loader/loader.h"
-#include "core/movie.h"
 #include "video_core/debug_utils/debug_utils.h"
 #include "video_core/frame_liveness.h"
 #include "video_core/frame_state_dump.h"
@@ -76,7 +77,9 @@ void MeasureListRepeat(const u8* data, u32 size, PAddr address) {
 
 } // Anonymous namespace
 
+/// 3DS hardware I/O virtual base addresses for LCD and GPU register blocks (3dbrew).
 constexpr VAddr VADDR_LCD = 0x1ED02000;
+/// 3DS hardware I/O virtual base address for PICA/GPU registers (3dbrew).
 constexpr VAddr VADDR_GPU = 0x1EF00000;
 
 class DelayGenerator {
@@ -141,15 +144,217 @@ MICROPROFILE_DEFINE(GPU_CmdlistProcessing, "GPU", "Cmdlist Processing", MP_RGB(1
 
 /// Whether the commands a game sends are decoded on a thread of their own while the game goes
 /// on. The way it is done where it has run, Android on arm64; elsewhere not until it has been
-/// tried there. Not with OpenGL, whose calls work only on the thread that has its context.
+/// tried there. (OpenGL, whose calls work only on the thread that has its context, could not
+/// take it: this build for Android has no OpenGL renderer.)
+#if defined(__ANDROID__) && defined(__aarch64__) && defined(ENABLE_OPENGL)
+#error "The Android build of this fork is made without the OpenGL renderer (-DENABLE_OPENGL=OFF)"
+#endif
 static bool WantsDecoderThread() {
 #if defined(__ANDROID__) && defined(__aarch64__)
-    return Settings::GetWorkingGraphicsAPI() != Settings::GraphicsAPI::OpenGL &&
-           (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyGpuDecoding) == 0;
+    return true;
 #else
     return false;
 #endif
 }
+
+/**
+ * The check of the rules that leave out a second eye's run (VideoCore::RuleVerify). What the
+ * GPU drew is written to the emulated memory as the console would hold it there, which is at
+ * the console's resolution whatever the game is rendered at, and kept; what is there after the
+ * run was carried out is held against it byte by byte.
+ */
+class GPU::TargetCheck final : public RuleVerify {
+public:
+    explicit TargetCheck(GPU& gpu_) : gpu{gpu_} {}
+
+    bool Due() override {
+        if ((Common::TraceMarkers::Experiments4() & Common::TraceMarkers::VerifyListRepeat) == 0) {
+            return false;
+        }
+        return turn++ % EVERY == 0;
+    }
+
+    bool Keep(PAddr start, PAddr end) override {
+        kept_start = 0;
+        if (!Read(start, end, kept)) {
+            return false;
+        }
+        kept_start = start;
+        not_drawn = gpu.impl->rasterizer->DrawsNotDrawn();
+        return true;
+    }
+
+    bool Differs(const char* rule, PAddr start, PAddr end) override {
+        const bool comparable = kept_start != 0 && start == kept_start &&
+                                end - start == kept.size() &&
+                                // (a draw that was held back for want of its pipeline is not in
+                                // the image: nothing can be told from it)
+                                gpu.impl->rasterizer->DrawsNotDrawn() == not_drawn &&
+                                Read(start, end, now);
+        kept_start = 0;
+        if (!comparable) {
+            not_comparable++;
+            return false;
+        }
+        u32 differing = 0;
+        for (std::size_t at = 0; at < now.size(); at++) {
+            differing += now[at] != kept[at];
+        }
+        made++;
+        const bool different = differing > MOST_BYTES_OFF;
+        if (differing != 0) {
+            different_images += different;
+            if (told < 16 || (told & 63) == 0) {
+                u64 sum = 0;
+                u32 off_gt_8 = 0;
+                u32 off_gt_32 = 0;
+                std::size_t first_off = now.size();
+                std::size_t last_off = 0;
+                for (std::size_t at = 0; at < now.size(); at++) {
+                    if (now[at] == kept[at]) {
+                        continue;
+                    }
+                    const u32 d = now[at] > kept[at] ? now[at] - kept[at] : kept[at] - now[at];
+                    sum += d;
+                    off_gt_8 += d > 8;
+                    off_gt_32 += d > 32;
+                    if (first_off == now.size()) {
+                        first_off = at;
+                    }
+                    last_off = at;
+                }
+                const double avg =
+                    !now.empty() ? static_cast<double>(sum) / static_cast<double>(now.size()) : 0.0;
+                LOG_WARNING(HW_GPU,
+                            "Check of the rule '{}': the image at {:08X}, drawn after all, has {} "
+                            "of {} bytes other than the one the rule took it to repeat ({} off by "
+                            ">8, {} by >32, {:.2f} avg, bytes {:X}..{:X}, first {:02X}->{:02X}){}",
+                            rule, start, differing, now.size(), off_gt_8, off_gt_32, avg, first_off,
+                            last_off, kept[first_off], now[first_off],
+                            different ? "" : " (taken for the same image)");
+            }
+            told++;
+        }
+        if (made == 16 || made % 256 == 0) {
+            LOG_INFO(HW_GPU,
+                     "Checks of the rules that leave a repeated run out: {} made, {} found "
+                     "another image, {} could not be compared",
+                     made, different_images, not_comparable);
+        }
+        CHECKED_GUESS(!different,
+                      "the rule '{}' took a run for a repetition that made another image: {} of "
+                      "{} bytes at {:08X}",
+                      rule, differing, now.size(), start);
+        return different;
+    }
+
+    void Apart(const char* rule, const DrawPixelCopy& copy) override {
+        const u32 span =
+            copy.rows == 0 ? 0 : (copy.rows - 1) * copy.stride_bytes + copy.row_bytes;
+        const bool comparable = span != 0 && kept_start == copy.source && kept.size() == span &&
+                                gpu.impl->rasterizer->DrawsNotDrawn() == not_drawn &&
+                                Read(copy.source, copy.source + span, now);
+        kept_start = 0;
+        if (!comparable) {
+            not_comparable++;
+            return;
+        }
+        u64 rgb_bytes = 0;
+        u64 rgb_sum = 0;
+        u64 rgb_gt_8 = 0;
+        u64 rgb_gt_32 = 0;
+        u64 alpha_bytes = 0;
+        u64 alpha_sum = 0;
+        u64 alpha_gt_8 = 0;
+        u64 alpha_gt_32 = 0;
+        const bool split_alpha = (copy.row_bytes & 3u) == 0;
+        for (u32 row = 0; row < copy.rows; row++) {
+            // (What lies between two rows of tiles is not of the image)
+            const std::size_t begin = std::size_t{row} * copy.stride_bytes;
+            for (std::size_t at = begin; at < begin + copy.row_bytes; at++) {
+                const u32 with_both = now[at];
+                const u32 with_first = kept[at];
+                const u32 off =
+                    with_both > with_first ? with_both - with_first : with_first - with_both;
+                // In PICA RGBA8 (EncodeRGBA8), byte 0 of every 4-byte pixel is alpha
+                if (split_alpha && ((at - begin) & 3u) == 0) {
+                    alpha_bytes++;
+                    alpha_sum += off;
+                    alpha_gt_8 += off > 8;
+                    alpha_gt_32 += off > 32;
+                } else {
+                    rgb_bytes++;
+                    rgb_sum += off;
+                    rgb_gt_8 += off > 8;
+                    rgb_gt_32 += off > 32;
+                }
+            }
+        }
+        measured++;
+        if (measured <= 16 || (measured & 63) == 0) {
+            const double rgb_avg =
+                rgb_bytes != 0 ? static_cast<double>(rgb_sum) / static_cast<double>(rgb_bytes)
+                               : 0.0;
+            if (split_alpha) {
+                const double alpha_avg =
+                    alpha_bytes != 0
+                        ? static_cast<double>(alpha_sum) / static_cast<double>(alpha_bytes)
+                        : 0.0;
+                LOG_INFO(HW_GPU,
+                         "Check of the rule '{}': the image at {:08X} with the scene drawn twice "
+                         "and blended, against its first pass alone: RGB ({} bytes) {} >8, {} >32, "
+                         "{:.2f} avg; alpha ({} bytes) {} >8, {} >32, {:.2f} avg",
+                         rule, copy.source, rgb_bytes, rgb_gt_8, rgb_gt_32, rgb_avg, alpha_bytes,
+                         alpha_gt_8, alpha_gt_32, alpha_avg);
+            } else {
+                LOG_INFO(HW_GPU,
+                         "Check of the rule '{}': the image at {:08X} with the scene drawn twice "
+                         "and blended, against its first pass alone: of {} bytes {} are off by "
+                         "more than 8 and {} by more than 32 of 255, {:.2f} on average",
+                         rule, copy.source, rgb_bytes, rgb_gt_8, rgb_gt_32, rgb_avg);
+            }
+        }
+    }
+
+private:
+    /// One check for this many times a rule could have one: the run is drawn twice then,
+    /// and reading the images back waits for the GPU
+    static constexpr u32 EVERY = 64;
+    /// As many bytes may differ in what is still taken for the same image. Two runs the
+    /// rules take for the same may have uniforms a millionth apart, which can move an edge by
+    /// a pixel in a place or two. A guess: to be set by what the checks show on a device.
+    static constexpr u32 MOST_BYTES_OFF = 64;
+    /// The largest stretch that is read back for a check (a top screen of four bytes a pixel
+    /// is under half a megabyte)
+    static constexpr u32 MOST_BYTES = 4u << 20;
+
+    bool Read(PAddr start, PAddr end, std::vector<u8>& bytes) {
+        bytes.clear();
+        if (start == 0 || end <= start || end - start > MOST_BYTES ||
+            gpu.impl->memory.PhysicalBytesFrom(start) < end - start) {
+            return false;
+        }
+        gpu.impl->rasterizer->WriteBackForCheck(start, end - start);
+        const u8* const memory = gpu.impl->memory.GetPhysicalPointer(start);
+        if (memory == nullptr) {
+            return false;
+        }
+        bytes.assign(memory, memory + (end - start));
+        return true;
+    }
+
+    GPU& gpu;
+    u32 turn{};
+    PAddr kept_start{};
+    std::vector<u8> kept;
+    std::vector<u8> now;
+    u64 not_drawn{};
+    u32 made{};
+    u32 different_images{};
+    u32 not_comparable{};
+    u32 told{};
+    u32 measured{};
+};
 
 GPU::GPU(Core::System& system, Frontend::EmuWindow& emu_window,
          Frontend::EmuWindow* secondary_window)
@@ -160,10 +365,15 @@ GPU::GPU(Core::System& system, Frontend::EmuWindow& emu_window,
     // The rules that find work that need not be done. This is the one place they are named:
     // a new rule is a class behind VideoCore::WorkRule and a line here. Their order does not
     // matter, each is told of everything and votes.
-    work_rules->Add(std::make_unique<RepeatedEyeRule>());
-    work_rules->Add(std::make_unique<RepeatedRunRule>());
+#ifdef CITRA_ENABLE_TRACE_MARKERS
+    // (The switch of the checks is read by builds with trace markers only: in any other the
+    // rules are given nobody to ask, and nothing of it is in their way)
+    rule_verify = std::make_unique<TargetCheck>(*this);
+#endif
+    work_rules->Add(std::make_unique<RepeatedEyeRule>(rule_verify.get()));
+    work_rules->Add(std::make_unique<RepeatedRunRule>(rule_verify.get()));
     work_rules->Add(std::make_unique<TwinPassRule>(
-        [this](const DrawPixelCopy& copy) { CarryOutPixelCopy(copy); }));
+        [this](const DrawPixelCopy& copy) { CarryOutPixelCopy(copy); }, rule_verify.get()));
 
     impl->vblank_event = impl->timing.RegisterEvent(
         "GPU::VBlankCallback",
@@ -172,6 +382,7 @@ GPU::GPU(Core::System& system, Frontend::EmuWindow& emu_window,
 
     // Bind the rasterizer to the PICA GPU
     impl->pica.BindRasterizer(impl->rasterizer);
+    impl->rasterizer->SetFrameLiveness(frame_liveness);
     impl->pica.SetWorkRules(work_rules.get());
     CITRA_FRAME_DUMP_GAME_START();
 
@@ -223,6 +434,7 @@ inline void SpinPause() {
 
 void GPU::DecoderLoop() {
     Common::SetCurrentThreadName("GpuDecoder");
+    Common::Checked::SetRole(Common::Checked::Role::Decoder);
     impl->decoder_id.store(std::this_thread::get_id());
     std::unique_lock lock{impl->decoder_mutex};
     while (true) {
@@ -289,7 +501,17 @@ void GPU::DecoderLoop() {
                  next.command.id == Service::GSP::CommandId::MemoryFill)) [[unlikely]] {
                 std::this_thread::sleep_for(std::chrono::milliseconds{3});
             }
-            Execute(next.command);
+            const Result exec_result = Execute(next.command);
+            if (exec_result.IsError()) [[unlikely]] {
+                const u32 count = impl->decoder_errors.fetch_add(1, std::memory_order_relaxed);
+                if (count < 8) {
+                    LOG_ERROR(HW_GPU,
+                              "Queued GPU command id={} returned error {:08X} on decoder thread",
+                              static_cast<u32>(next.command.id.Value()), exec_result.raw);
+                }
+                CHECKED(false, "GPU::DecoderLoop queued command id={} returned error {:08X}",
+                        static_cast<u32>(next.command.id.Value()), exec_result.raw);
+            }
             impl->pica.UseCommandListCopy(nullptr);
             impl->pica.UseCalledLists(nullptr, nullptr);
             impl->memory.DropGpuSnapshot();
@@ -368,6 +590,7 @@ void GPU::DecoderLoop() {
         }
         if (--impl->pending == 0) {
             impl->has_pending.store(false);
+            Common::Checked::SetDecoderBusy(false);
             impl->decoder_idle.notify_all();
         }
     }
@@ -408,6 +631,20 @@ Result GPU::Submit(const Service::GSP::Command& command) {
             WaitIdle(WaitReason::Command);
         }
         return Execute(command);
+    }
+    // Validate queued MemoryFill buffer ranges synchronously so invalid commands still return
+    // ResultInvalidGpuBuffer to the caller immediately (plan E4).
+    if (command.id == CommandId::MemoryFill) {
+        const auto& params = command.memory_fill;
+        const auto valid_range = [this](u32 start, u32 end) {
+            return start == 0 ||
+                   (start < end && VirtualToPhysicalAddress(start, end - start).has_value());
+        };
+        if (!valid_range(params.start1, params.end1) || !valid_range(params.start2, params.end2))
+            [[unlikely]] {
+            WaitIdle(WaitReason::Command);
+            return Execute(command);
+        }
     }
     impl->emulation_id.store(std::this_thread::get_id());
 
@@ -571,6 +808,7 @@ Result GPU::Submit(const Service::GSP::Command& command) {
         impl->queued.push_back(std::move(item));
         ++impl->pending;
         impl->has_pending.store(true);
+        Common::Checked::SetDecoderBusy(true);
         impl->has_queued.store(true);
     }
     impl->decoder_wake.notify_one();
@@ -579,20 +817,15 @@ Result GPU::Submit(const Service::GSP::Command& command) {
         // The pacing of a game that renders ahead of the display, see MemoryTransfer: the
         // copy that completes a second image for the top screen within one VBlank period is
         // not reported as done until the VBlank
-        const bool paced =
-            (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyRenderPace) == 0;
-        if (paced && !tell.empty() && render_pace.filled != 0 &&
-            render_pace.filled != pace_target && render_pace.held == 0 && PacesAhead()) {
-            if (!render_pace.reported) {
-                render_pace.reported = true;
+        if (!tell.empty() && render_pace.ShouldHold(pace_target, true)) {
+            if (render_pace.MarkReported()) {
                 LOG_INFO(HW_GPU, "The game renders faster than the display shows: its images for "
                                  "the top screen are paced to the VBlank");
             }
-            render_pace.held = pace_target;
-            render_pace.held_delay = tell.front().delay;
+            render_pace.Hold(pace_target, tell.front().delay);
             return ResultSuccess;
         }
-        render_pace.filled = pace_target;
+        render_pace.NoteFilled(pace_target);
     }
     for (const Impl::RaisedInterrupt& interrupt : tell) {
         impl->deliver_interrupt(interrupt.id, interrupt.delay);
@@ -605,13 +838,9 @@ bool GPU::CompletesEarly() const {
 }
 
 bool GPU::UsesDecoder() const {
-    if (!impl->decoder.joinable()) {
-        return false;
-    }
-    // A movie plays back right only with every interrupt where it was when it was recorded:
-    // commands are then decoded where the game hands them over, as they always were
-    const Core::Movie::PlayMode movie = impl->system.Movie().GetPlayMode();
-    return movie != Core::Movie::PlayMode::Recording && movie != Core::Movie::PlayMode::Playing;
+    // (Input movies are not played or recorded by this build: nothing asks for commands to be
+    // decoded where the game hands them over, with every interrupt where a recording had it.)
+    return impl->decoder.joinable();
 }
 
 PAddr GPU::PaceTargetOf(const Service::GSP::Command& command) {
@@ -647,15 +876,8 @@ PAddr GPU::PaceTargetOf(const Service::GSP::Command& command) {
     if (output_start == 0) {
         return 0;
     }
-    const u32 buffer_size = render_pace.stride * impl->pica.regs.framebuffer_config[0].height;
-    PAddr target = 0;
-    for (const PAddr buffer : render_pace.shown) {
-        if (buffer != 0 && output_start < buffer + buffer_size &&
-            buffer < output_start + output_extent) {
-            target = buffer;
-        }
-    }
-    return target;
+    const u32 buffer_size = render_pace.Stride() * impl->pica.regs.framebuffer_config[0].height;
+    return render_pace.FindShownTarget(output_start, output_extent, buffer_size);
 }
 
 std::optional<std::pair<PAddr, u32>> GPU::SourceOf(const Service::GSP::Command& command) {
@@ -782,9 +1004,9 @@ void GPU::NoteGameAccess(PAddr addr, u32 size, bool write) {
     work_rules->GameAccess(addr, addr + size, write);
 }
 
-void GPU::WaitIdle(WaitReason reason) {
+GPU::IdleToken GPU::WaitIdle(WaitReason reason) {
     if (!impl->decoder.joinable() || std::this_thread::get_id() == impl->decoder_id.load()) {
-        return;
+        return IdleToken{};
     }
     impl->touched[static_cast<std::size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
     if (impl->has_pending.load()) {
@@ -807,9 +1029,24 @@ void GPU::WaitIdle(WaitReason reason) {
                                      std::memory_order_relaxed);
     }
     DeliverInterrupts();
+    return IdleToken{};
+}
+
+void GPU::ResetHeuristics(ResetReason reason, IdleToken) {
+    impl->pica.ResetHeuristics(reason == ResetReason::TitleSwitch);
+    if (impl->rasterizer != nullptr) {
+        impl->rasterizer->ResetHeuristics();
+    }
+    if (reason != ResetReason::ClearAll) {
+        render_pace.ResetTransient();
+    }
+    if (reason == ResetReason::StateLoad || reason == ResetReason::TitleSwitch) {
+        work_rules->OtherWork();
+    }
 }
 
 void GPU::ReportDecoderWaits() {
+    /// VBlanks (~10 s at 60 Hz) between periodic decoder-wait summary log lines.
     static constexpr u32 REPORT_VBLANKS = 600;
     if (!impl->decoder.joinable() || ++impl->report_vblanks < REPORT_VBLANKS) {
         return;
@@ -862,6 +1099,13 @@ void GPU::ReportDecoderWaits() {
         waits += fmt::format(", {:.0f} a vblank left uncopied for lists whose draws do not "
                              "read them, {} read without a copy",
                              static_cast<double>(left_uncopied) / REPORT_VBLANKS, unheld);
+    }
+    if (const auto first = impl->memory.TakeFirstReadFigures();
+        std::ranges::any_of(first, [](u32 pages) { return pages != 0; })) {
+        waits += fmt::format("; pages read for the first time, held for no command until "
+                             "then: {} of vertex data, {} of index data, {} of textures, {} of "
+                             "called lists, {} other",
+                             first[1], first[2], first[3], first[4], first[0]);
     }
     if (const auto ages = impl->memory.VolatileAgesNow();
         volatile_pages != 0 || ages.forgotten != 0 || ages.armed_again != 0) {
@@ -945,6 +1189,11 @@ void GPU::ReportDecoderWaits() {
              "Decoder thread, a vblank: {:.2f} ms of work in {:.1f} commands; the emulation "
              "thread waited {:.2f} ms for it: {}",
              decoder_ms, commands, waited_ms, waits);
+    if (const u32 errors = impl->decoder_errors.exchange(0, std::memory_order_relaxed);
+        errors != 0) {
+        LOG_ERROR(HW_GPU, "Decoder thread: {} queued commands returned errors in the last {} vblanks",
+                  errors, REPORT_VBLANKS);
+    }
     // Lists sent again unchanged that were not drawn again (Pica::PicaCore::ProcessCmdList)
     const auto repeats = impl->pica.TakeListRepeatFigures();
     // clang-format off
@@ -1121,7 +1370,7 @@ void GPU::InvalidateRegion(PAddr addr, u32 size) {
 }
 
 void GPU::ClearAll(bool flush) {
-    WaitIdle();
+    const IdleToken idle = WaitIdle();
     // The state may be about to be written out, page tables and all
     impl->memory.DisarmAll();
     if (flush) {
@@ -1129,8 +1378,8 @@ void GPU::ClearAll(bool flush) {
         work_rules->Settle();
     }
     impl->rasterizer->ClearAll(flush);
-    // What was kept of lists is of surfaces that are gone
-    impl->pica.ForgetListRepeats();
+    // Reset learned heuristics whose cached surfaces/state are gone
+    ResetHeuristics(ResetReason::ClearAll, idle);
 }
 
 Result GPU::Execute(const Service::GSP::Command& command) {
@@ -1286,10 +1535,8 @@ void GPU::SetBufferSwap(u32 screen_id, const Service::GSP::FrameBufferInfo& info
         // What the pacing rule goes by is kept where the game is told "done": here
         if (screen_id == 0) {
             if (const auto left = VirtualToPhysicalAddress(info.address_left, info.stride)) {
-                if (std::ranges::find(render_pace.shown, *left) == render_pace.shown.end()) {
-                    render_pace.shown[render_pace.shown_next++ % render_pace.shown.size()] = *left;
-                }
-                render_pace.stride = info.stride;
+                render_pace.NoteShown(*left);
+                render_pace.SetStride(info.stride);
             }
             // The game's frame ends here, whenever the decoder gets to it
             impl->system.perf_stats->EndGameFrame();
@@ -1334,9 +1581,8 @@ void GPU::SetBufferSwap(u32 screen_id, const Service::GSP::FrameBufferInfo& info
     } else {
         framebuffer.address_left2 = *phys_address_left;
     }
-    if (screen_id == 0 && !from_queue &&
-        std::ranges::find(render_pace.shown, *phys_address_left) == render_pace.shown.end()) {
-        render_pace.shown[render_pace.shown_next++ % render_pace.shown.size()] = *phys_address_left;
+    if (screen_id == 0 && !from_queue) {
+        render_pace.NoteShown(*phys_address_left);
     }
 
     framebuffer.stride = info.stride;
@@ -1361,7 +1607,8 @@ void GPU::SetBufferSwap(u32 screen_id, const Service::GSP::FrameBufferInfo& info
         CITRA_FRAME_DUMP("bufferswap top (guest frame end) to {:08X}, {} bytes a row, {} rows",
                          *phys_address_left, info.stride, framebuffer.height.Value());
         right_eye_disabler->ReportEndFrame();
-        work_rules->EndFrame(FrameFacts{impl->pica.regs.framebuffer_config[0]});
+        work_rules->EndFrame(FrameFacts{impl->pica.regs.framebuffer_config[0],
+                                        Settings::values.disable_right_eye_render.GetValue()});
     }
 }
 
@@ -1469,7 +1716,8 @@ void GPU::SetFreeCam(const std::array<f32, 16>& matrix, bool skip_2d) {
 #endif
 
 void GPU::ApplyPerProgramSettings(u64 program_ID) {
-    WaitIdle();
+    const IdleToken idle = WaitIdle();
+    ResetHeuristics(ResetReason::TitleSwitch, idle);
     auto hack = Common::Hacks::hack_manager.GetHack(
         Common::Hacks::HackType::ACCURATE_MULTIPLICATION, program_ID);
     bool use_accurate_mul = Settings::values.shaders_accurate_mul.GetValue();
@@ -1754,58 +2002,33 @@ void GPU::MemoryTransfer() {
             output_extent = (output_size / row - 1) * (row + gap) + row;
         }
     }
-    PAddr target = 0;
-    for (const PAddr buffer : render_pace.shown) {
-        if (buffer != 0 && output_start < buffer + buffer_size &&
-            buffer < output_start + output_extent) {
-            target = buffer;
-        }
-    }
-    const bool paced =
-        (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyRenderPace) == 0;
-    if (paced && target != 0 && render_pace.filled != 0 && render_pace.filled != target &&
-        render_pace.held == 0 && PacesAhead()) {
+    const PAddr target = render_pace.FindShownTarget(output_start, output_extent, buffer_size);
+    if (render_pace.ShouldHold(target, true)) {
         CITRA_FRAME_DUMP("  the game is ahead of the display: this copy completes at the VBlank");
-        if (!render_pace.reported) {
-            render_pace.reported = true;
+        if (render_pace.MarkReported()) {
             LOG_INFO(HW_GPU, "The game renders faster than the display shows: its images for "
                              "the top screen are paced to the VBlank");
         }
-        render_pace.held = target;
-        render_pace.held_delay = delay;
+        render_pace.Hold(target, delay);
         return;
     }
     if (target != 0) {
         CITRA_FRAME_DUMP("  an image for the top screen, in the buffer at {:08X}", target);
-        render_pace.filled = target;
+        render_pace.NoteFilled(target);
     }
     impl->signal_interrupt(Service::GSP::InterruptId::PPF, delay);
 }
 
 void GPU::FinishHeldTransfer() {
-    WaitIdle();
-    if (render_pace.held == 0) {
+    FinishHeldTransfer(WaitIdle());
+}
+
+void GPU::FinishHeldTransfer(IdleToken) {
+    if (!render_pace.HasHeld()) {
         return;
     }
-    impl->signal_interrupt(Service::GSP::InterruptId::PPF, render_pace.held_delay);
-    render_pace.filled = std::exchange(render_pace.held, 0);
-}
-
-bool GPU::PacesAhead() {
-    // A game that does not wait for the display finishes a second image within a VBlank period
-    // again and again (Luigi's Mansion: Dark Moon, about one period in three). One that waits
-    // for it may do so in a burst of light frames, where a scene starts: a console's GPU would
-    // have been as quick with those, and the game, told late, is not where it means to be (A
-    // Link Between Worlds, at a 120 Hz display, stood at a black screen for good after the
-    // opening dream). So only the first kind is held to the VBlank.
-    static constexpr int PERIODS_AHEAD = 4;
-    render_pace.ahead_now = true;
-    return std::popcount(render_pace.ahead_history) >= PERIODS_AHEAD;
-}
-
-void GPU::EndPacePeriod() {
-    render_pace.ahead_history = (render_pace.ahead_history << 1) | (render_pace.ahead_now ? 1 : 0);
-    render_pace.ahead_now = false;
+    impl->signal_interrupt(Service::GSP::InterruptId::PPF, render_pace.HeldDelay());
+    render_pace.ReleaseHeld();
 }
 
 void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
@@ -1857,12 +2080,12 @@ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
         impl->deliver_interrupt(Service::GSP::InterruptId::PDC1, 0);
 
         // The image whose completion was held for this VBlank is the first of the new period
-        EndPacePeriod();
-        if (render_pace.held != 0) {
-            impl->deliver_interrupt(Service::GSP::InterruptId::PPF, render_pace.held_delay);
-            render_pace.filled = std::exchange(render_pace.held, 0);
+        render_pace.EndPeriod();
+        if (render_pace.HasHeld()) {
+            impl->deliver_interrupt(Service::GSP::InterruptId::PPF, render_pace.HeldDelay());
+            render_pace.ReleaseHeld();
         } else {
-            render_pace.filled = 0;
+            render_pace.ClearFilled();
         }
         if (!presents) {
             impl->timing.ScheduleEvent(period - cycles_late, impl->vblank_event);
@@ -1889,11 +2112,11 @@ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
     impl->signal_interrupt(Service::GSP::InterruptId::PDC1, 0);
 
     // The image whose completion was held for this VBlank is the first of the new period
-    EndPacePeriod();
-    if (render_pace.held != 0) {
+    render_pace.EndPeriod();
+    if (render_pace.HasHeld()) {
         FinishHeldTransfer();
     } else {
-        render_pace.filled = 0;
+        render_pace.ClearFilled();
     }
 
     // Present renderered frame.
@@ -1909,7 +2132,7 @@ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
 }
 
 void GPU::RecreateRenderer(Frontend::EmuWindow& emu_window, Frontend::EmuWindow* secondary_window) {
-    WaitIdle();
+    const IdleToken idle = WaitIdle();
     // Reset the renderer (this will destroy OpenGL resources)
     impl->renderer.reset();
 
@@ -1920,6 +2143,8 @@ void GPU::RecreateRenderer(Frontend::EmuWindow& emu_window, Frontend::EmuWindow*
 
     // Rebind the rasterizer to the PICA GPU
     impl->pica.BindRasterizer(impl->rasterizer);
+    impl->rasterizer->SetFrameLiveness(frame_liveness);
+    ResetHeuristics(ResetReason::RendererReset, idle);
 
     // Update the sw_blitter with the new rasterizer
     impl->sw_blitter = std::make_unique<SwRenderer::SwBlitter>(impl->memory, impl->rasterizer);
@@ -1957,10 +2182,65 @@ void GPU::ReleaseRenderer() {
     LOG_INFO(HW_GPU, "Renderer released for context destroy");
 }
 
+void GPU::PrepareForStateLoad() {
+    const IdleToken idle = WaitIdle();
+    if (impl->vblank_event) {
+        impl->timing.UnscheduleEvent(impl->vblank_event, 0);
+        impl->vblank_event = nullptr;
+    }
+    impl->signal_interrupt = nullptr;
+    impl->deliver_interrupt = nullptr;
+    impl->pica.SetInterruptHandler(impl->signal_interrupt);
+    impl->next_vblank_ticks = 0;
+    impl->vblank_count = 0;
+    impl->refresh_multiplier = 1;
+    impl->present_every = 1;
+    impl->presents_queued = 0;
+    impl->presents_done.store(0);
+    impl->frame_ordinal = 0;
+    impl->list_scan = {};
+    impl->list_scan_draws_known = false;
+    {
+        std::scoped_lock lock{impl->decoder_mutex};
+        impl->raised.clear();
+        impl->has_raised.store(false);
+        impl->working_raised.clear();
+        for (auto& k : impl->early_known) {
+            k.clear();
+        }
+        for (auto& a : impl->early_at) {
+            a.kind = ~u32{0};
+            a.raised.clear();
+        }
+    }
+    FinishHeldTransfer(idle);
+}
+
+void GPU::RebindTiming() {
+    impl->vblank_event = impl->timing.RegisterEvent(
+        "GPU::VBlankCallback",
+        [this](uintptr_t user_data, s64 cycles_late) { VBlankCallback(user_data, cycles_late); });
+    impl->timing.ScheduleEvent(FRAME_TICKS, impl->vblank_event);
+    if (impl->early_completion) {
+        impl->memory.TrackGpuReferences(true);
+    }
+}
+
 template <class Archive>
 void GPU::serialize(Archive& ar, const u32 file_version) {
-    WaitIdle();
+    const IdleToken idle = WaitIdle();
     ar & impl->pica;
+    if constexpr (Archive::is_loading::value) {
+        impl->pica.dirty_regs.SetAllDirty();
+        impl->pica.vs_setup.uniforms_dirty = true;
+        impl->pica.vs_setup.cached_shader = nullptr;
+        impl->pica.gs_setup.uniforms_dirty = true;
+        impl->pica.gs_setup.cached_shader = nullptr;
+        impl->pica.lighting.lut_dirty = impl->pica.lighting.LutAllDirty;
+        impl->pica.fog.lut_dirty = true;
+        impl->pica.proctex.table_dirty = impl->pica.proctex.TableAllDirty;
+        ResetHeuristics(ResetReason::StateLoad, idle);
+    }
 }
 
 SERIALIZE_IMPL(GPU)

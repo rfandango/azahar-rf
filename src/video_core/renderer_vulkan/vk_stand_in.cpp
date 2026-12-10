@@ -2,6 +2,7 @@
 // Licensed under GPLv2 or any later version
 // Refer to the license.txt file included.
 
+#include <algorithm>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -230,20 +231,21 @@ s32 AlphaTestMask(Pica::FramebufferRegs::CompareFunc func) {
 
 } // Anonymous namespace
 
-StandIn::StandIn(const Instance& instance_) : instance{instance_}, worker{1, "Stand-in shaders"} {
+StandIn::StandIn(const Instance& instance_, bool fast_mode_)
+    : instance{instance_}, fast_mode{fast_mode_}, worker{1, "Stand-in shaders"} {
     const bool barycentric = instance.IsFragmentShaderBarycentricSupported();
 
     // The file of what this driver made of this shader text
     {
         const auto uuid = instance.GetPipelineCacheUUID();
-        const u64 key =
-            Common::HashCombine(Common::ComputeHash64(uuid.data(), uuid.size()),
-                                u64{instance.GetVendorID()}, u64{instance.GetDeviceID()},
-                                u64{instance.GetPhysicalDevice().getProperties().driverVersion},
-                                u64{instance.OwnDriverVersion()},
-                                Common::ComputeHash64(HostShaders::VULKAN_STAND_IN_FRAG.data(),
-                                                      HostShaders::VULKAN_STAND_IN_FRAG.size()),
-                                u64{barycentric});
+        const u64 key = Common::HashCombine(
+            Common::ComputeHash64(uuid.data(), uuid.size()), u64{instance.GetVendorID()},
+            u64{instance.GetDeviceID()},
+            u64{instance.GetPhysicalDevice().getProperties().driverVersion},
+            u64{instance.OwnDriverVersion()},
+            Common::ComputeHash64(HostShaders::VULKAN_STAND_IN_FRAG.data(),
+                                  HostShaders::VULKAN_STAND_IN_FRAG.size()),
+            u64{barycentric}, u64{fast_mode});
         driver_cache_path = FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir) + "vulkan" +
                             DIR_SEP + "pipeline" + DIR_SEP +
                             fmt::format("stand_in-{:016X}.bin", key);
@@ -273,25 +275,129 @@ StandIn::StandIn(const Instance& instance_) : instance{instance_}, worker{1, "St
         LOG_INFO(Render_Vulkan, "Stand-in fragment shader: {} bytes of the driver's from {}",
                  data.size(), driver_cache_path);
     }
+    // Disk cache of the 26 compiled stand-in SPIR-V blobs (driver-independent; keyed by shader
+    // text, barycentric flag, and variant count). Loading cached SPIR-V drops boot compilation
+    // from ~415 ms of glslang down to a few milliseconds so every variant is ready before frame 0.
+    static constexpr u32 SPIRV_CACHE_MAGIC = 0x53495350u; // 'SISP'
+    static constexpr u32 SPIRV_CACHE_VERSION = 1u;
+    const u64 spv_key = Common::HashCombine(
+        Common::ComputeHash64(HostShaders::VULKAN_STAND_IN_FRAG.data(),
+                              HostShaders::VULKAN_STAND_IN_FRAG.size()),
+        u64{barycentric}, u64{NUM_VARIANTS}, u64{fast_mode});
+    const std::string spv_cache_path = FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir) +
+                                       "vulkan" + DIR_SEP + "pipeline" + DIR_SEP +
+                                       fmt::format("stand_in_spv-{:016X}.bin", spv_key);
+    std::array<std::vector<u32>, NUM_VARIANTS> cached_spirv;
+    bool spirv_cache_hit = false;
+    {
+        [[maybe_unused]] const auto load_start = ShaderTiming::Clock::now();
+        std::vector<u32> words;
+        if (FileUtil::IOFile file{spv_cache_path, "rb"}; file.IsOpen()) {
+            const std::size_t bytes = file.GetSize();
+            if (bytes >= (3 + NUM_VARIANTS) * sizeof(u32) && (bytes % sizeof(u32)) == 0) {
+                words.resize(bytes / sizeof(u32));
+                if (file.ReadBytes(words.data(), bytes) != bytes) {
+                    words.clear();
+                }
+            }
+        }
+        if (words.size() >= 3 + NUM_VARIANTS && words[0] == SPIRV_CACHE_MAGIC &&
+            words[1] == SPIRV_CACHE_VERSION && words[2] == NUM_VARIANTS) {
+            std::size_t cursor = 3 + NUM_VARIANTS;
+            bool ok = true;
+            for (u32 v = 0; v < NUM_VARIANTS; v++) {
+                const u32 count = words[3 + v];
+                if (count < 5 || cursor + count > words.size() || words[cursor] != 0x07230203u) {
+                    ok = false;
+                    break;
+                }
+                cached_spirv[v].assign(words.begin() + cursor, words.begin() + cursor + count);
+                cursor += count;
+            }
+            if (ok && cursor == words.size()) {
+                spirv_cache_hit = true;
+                for (u32 variant = 0; variant < NUM_VARIANTS; variant++) {
+                    shaders[variant] = std::make_unique<Shader>(instance);
+                    shaders[variant]->module =
+                        CompileSPV(cached_spirv[variant], instance.GetDevice());
+                    shaders[variant]->MarkDone();
+                }
+                LOG_INFO(Render_Vulkan,
+                         "Stand-in fragment shader: loaded {} cached SPIR-V variants in {:.1f} ms "
+                         "from {}",
+                         NUM_VARIANTS, ShaderTiming::MsSince(load_start), spv_cache_path);
+            }
+        }
+    }
+    if (spirv_cache_hit) {
+        return;
+    }
+
+    auto built_spirv = std::make_shared<std::array<std::vector<u32>, NUM_VARIANTS>>();
     for (u32 variant = 0; variant < NUM_VARIANTS; variant++) {
         shaders[variant] = std::make_unique<Shader>(instance);
         Shader* const shader = shaders[variant].get();
         // Compiled by the worker, or by the build of a pipeline that comes to need it before
-        shader->compile = [this, shader, variant, barycentric] {
+        shader->compile = [this, shader, variant, barycentric, built_spirv] {
             [[maybe_unused]] const auto start = ShaderTiming::Clock::now();
-            const bool plain = variant < STAND_IN_PLAIN_VARIANTS;
-            // (The plain ones: unit 0 and the depth as the first six have them, with lighting in
-            // those and without in the six after them)
-            const u32 shape = variant % STAND_IN_LIT_VARIANTS;
+            u32 tex0_kind = 0;
+            u32 writes_depth = 0;
+            u32 shadow_target = 0;
+            u32 lit = 1;
+            u32 proctex = 0;
+            u32 own_pixel = 0;
+            u32 blend_emul = 0;
+            u32 custom_normal = 0;
+            if (variant < STAND_IN_PLAIN_VARIANTS) {
+                const u32 shape = variant % STAND_IN_LIT_VARIANTS;
+                tex0_kind = shape / 2;
+                writes_depth = shape % 2;
+                lit = variant < STAND_IN_LIT_VARIANTS ? 1u : 0u;
+            } else if (variant < STAND_IN_PROCTEX_UNLIT_VARIANT) {
+                tex0_kind = variant - STAND_IN_PROCTEX_LIT_BASE;
+                writes_depth = 2;
+                proctex = 1;
+            } else if (variant == STAND_IN_PROCTEX_UNLIT_VARIANT) {
+                writes_depth = 2;
+                lit = 0;
+                proctex = 1;
+            } else if (variant == STAND_IN_CUSTOM_NORMAL_VARIANT) {
+                writes_depth = 2;
+                proctex = 1;
+                custom_normal = 1;
+            } else if (variant < STAND_IN_OWN_PIXEL_FAST_VARIANT) {
+                tex0_kind = variant - STAND_IN_SHADOW_BASE;
+                shadow_target = 1;
+                proctex = 1;
+            } else if (variant == STAND_IN_OWN_PIXEL_FAST_VARIANT) {
+                writes_depth = 2;
+                lit = 0;
+                own_pixel = 1;
+            } else if (variant == STAND_IN_OWN_PIXEL_FULL_VARIANT) {
+                writes_depth = 2;
+                proctex = 1;
+                own_pixel = 1;
+            } else if (variant == STAND_IN_BLEND_FAST_VARIANT) {
+                writes_depth = 2;
+                lit = 0;
+                blend_emul = 1;
+            } else {
+                tex0_kind = variant - STAND_IN_BLEND_FULL_BASE;
+                writes_depth = 2;
+                proctex = 1;
+                blend_emul = 1;
+            }
             const std::string code =
                 fmt::format("#version 450 core\n#define TEX0_KIND {}\n#define WRITES_DEPTH {}\n"
                             "#define BARYCENTRIC {}\n#define REAL_BRANCHES 1\n"
-                            "#define SHADOW_TARGET {}\n#define LIT {}\n#define HALF 1\n",
-                            plain ? shape / 2 : variant - STAND_IN_PLAIN_VARIANTS,
-                            plain ? shape % 2 : 0u, barycentric ? 1 : 0, plain ? 0 : 1,
-                            !plain || variant < STAND_IN_LIT_VARIANTS ? 1 : 0) +
+                            "#define SHADOW_TARGET {}\n#define LIT {}\n#define HALF 1\n"
+                            "#define PROCTEX {}\n#define OWN_PIXEL {}\n"
+                            "#define BLEND_EMUL {}\n#define CUSTOM_NORMAL {}\n"
+                            "#define FAST_STAND_IN {}\n",
+                            tex0_kind, writes_depth, barycentric ? 1 : 0, shadow_target, lit,
+                            proctex, own_pixel, blend_emul, custom_normal, fast_mode ? 1 : 0) +
                 std::string{HostShaders::VULKAN_STAND_IN_FRAG};
-            const std::vector<u32> spirv = CompileGLSL(code, vk::ShaderStageFlagBits::eFragment);
+            std::vector<u32> spirv = CompileGLSL(code, vk::ShaderStageFlagBits::eFragment);
             if (spirv.empty()) {
                 LOG_ERROR(Render_Vulkan, "The stand-in fragment shader {} did not compile",
                           variant);
@@ -299,6 +405,7 @@ StandIn::StandIn(const Instance& instance_) : instance{instance_}, worker{1, "St
             shader->module = CompileSPV(spirv, instance.GetDevice());
             LOG_SHADER_TIMING("Stand-in fragment shader {} compiled: {:.1f} ms, {} words", variant,
                               ShaderTiming::MsSince(start), spirv.size());
+            (*built_spirv)[variant] = std::move(spirv);
             shader->MarkDone();
         };
         worker.QueueWork([shader] {
@@ -306,6 +413,42 @@ StandIn::StandIn(const Instance& instance_) : instance{instance_}, worker{1, "St
             shader->CompileIfUnclaimed();
         });
     }
+    worker.QueueWork([this, built_spirv, spv_cache_path] {
+        PlaceBuildWorker(true);
+        std::size_t total_words = 3 + NUM_VARIANTS;
+        for (u32 v = 0; v < NUM_VARIANTS; v++) {
+            shaders[v]->WaitDone();
+            if ((*built_spirv)[v].size() < 5 || (*built_spirv)[v][0] != 0x07230203u) {
+                return;
+            }
+            total_words += (*built_spirv)[v].size();
+        }
+        std::vector<u32> out;
+        out.reserve(total_words);
+        out.push_back(SPIRV_CACHE_MAGIC);
+        out.push_back(SPIRV_CACHE_VERSION);
+        out.push_back(NUM_VARIANTS);
+        for (u32 v = 0; v < NUM_VARIANTS; v++) {
+            out.push_back(static_cast<u32>((*built_spirv)[v].size()));
+        }
+        for (u32 v = 0; v < NUM_VARIANTS; v++) {
+            out.insert(out.end(), (*built_spirv)[v].begin(), (*built_spirv)[v].end());
+        }
+        const std::string temp_path = spv_cache_path + ".tmp";
+        FileUtil::CreateFullPath(spv_cache_path);
+        {
+            FileUtil::IOFile file{temp_path, "wb"};
+            const std::size_t bytes = out.size() * sizeof(u32);
+            if (!file.IsOpen() || file.WriteBytes(out.data(), bytes) != bytes) {
+                return;
+            }
+        }
+        FileUtil::Delete(spv_cache_path);
+        if (FileUtil::Rename(temp_path, spv_cache_path)) {
+            LOG_INFO(Render_Vulkan, "Stand-in fragment shader: stored {} cached SPIR-V words to {}",
+                     out.size(), spv_cache_path);
+        }
+    });
 }
 
 StandIn::~StandIn() {
@@ -342,42 +485,57 @@ void StandIn::StoreDriverCacheWhenGrown() {
     });
 }
 
-const char* StandIn::WhyNotKnown(const FSConfig& fs, const Pica::Shader::UserConfig& user,
-                                 TextureType bound_to_unit_0) {
+const char* StandInWhyNotKnown(const FSConfig& fs, const Pica::Shader::UserConfig& user,
+                               TextureType bound_to_unit_0) {
     const auto& framebuffer = fs.framebuffer;
     const auto& texture = fs.texture;
-    if (user.use_custom_normal) {
-        return "a normal map of a texture pack";
-    }
-    if (texture.own_pixel != 0) {
-        return "its target read at the pixel it writes";
-    }
-    if (framebuffer.requested_rgb_blend.RequiresMinMaxEmulation() ||
-        framebuffer.requested_alpha_blend.RequiresMinMaxEmulation()) {
-        return "blending by the lesser or the greater, done in the shader";
-    }
-    if (framebuffer.logic_op != Pica::FramebufferRegs::LogicOp::Copy) {
-        return "a logic operation done in the shader";
-    }
-    if (texture.fog_mode == Pica::TexturingRegs::FogMode::Gas) {
-        return "gas";
-    }
     if (bound_to_unit_0 == TextureType::ShadowCube) {
         return "a cube of shadow maps";
+    }
+    using LogicOp = Pica::FramebufferRegs::LogicOp;
+    const LogicOp logic_op = framebuffer.logic_op.Value();
+    if (logic_op != LogicOp::Copy && logic_op != LogicOp::Clear && logic_op != LogicOp::Set &&
+        logic_op != LogicOp::CopyInverted && logic_op != LogicOp::NoOp) {
+        return "an unimplemented logic operation done in the shader";
+    }
+    const bool blend_emul = framebuffer.requested_rgb_blend.RequiresMinMaxEmulation() ||
+                            framebuffer.requested_alpha_blend.RequiresMinMaxEmulation();
+    const bool own_pixel = texture.own_pixel != 0;
+    const bool custom_normal = user.use_custom_normal != 0 && fs.lighting.enable != 0 &&
+                               framebuffer.color_unused == 0;
+    const bool non_2d_unit0 =
+        bound_to_unit_0 == TextureType::Shadow2D || bound_to_unit_0 == TextureType::TextureCube;
+    if (own_pixel) {
+        if (framebuffer.shadow_rendering || blend_emul || custom_normal ||
+            ((texture.own_pixel & 1u) == 0 && non_2d_unit0)) {
+            return "own-pixel read combined with incompatible shader mode";
+        }
+    }
+    if (custom_normal) {
+        if (framebuffer.shadow_rendering || blend_emul || non_2d_unit0) {
+            return "custom normal map combined with incompatible shader mode";
+        }
+    }
+    if (blend_emul && framebuffer.shadow_rendering) {
+        return "min/max blend emulation during shadow rendering";
     }
     return nullptr;
 }
 
-bool StandIn::Configure(const FSConfig& fs, const Pica::Shader::UserConfig& user,
-                        TextureType bound_to_unit_0, u32 rate_log2, StandInConfig& config,
-                        u32& variant) {
+const char* StandIn::WhyNotKnown(const FSConfig& fs, const Pica::Shader::UserConfig& user,
+                                 TextureType bound_to_unit_0) {
+    return StandInWhyNotKnown(fs, user, bound_to_unit_0);
+}
+
+bool StandInConfigure(const FSConfig& fs, const Pica::Shader::UserConfig& user,
+                      TextureType bound_to_unit_0, u32 rate_log2, StandInConfig& config,
+                      u32& variant) {
     const auto& framebuffer = fs.framebuffer;
     const auto& texture = fs.texture;
     const auto& lighting = fs.lighting;
 
-    // (The procedural texture is another thing it does not do: below, where it is taken)
     const TextureType texture0_type = texture.texture0_type.Value();
-    if (WhyNotKnown(fs, user, bound_to_unit_0) != nullptr) {
+    if (StandInWhyNotKnown(fs, user, bound_to_unit_0) != nullptr) {
         return false;
     }
 
@@ -385,16 +543,6 @@ bool StandIn::Configure(const FSConfig& fs, const Pica::Shader::UserConfig& user
     const u32 kind = bound_to_unit_0 == TextureType::Shadow2D      ? 1u
                      : bound_to_unit_0 == TextureType::TextureCube ? 2u
                                                                    : 0u;
-    if (framebuffer.shadow_rendering) {
-        variant = STAND_IN_PLAIN_VARIANTS + kind;
-    } else {
-        // (Without lighting, or with nobody to read the colour, the variant that has none of it:
-        // the GPU shades more fragments at a time with a shader that takes fewer registers)
-        const bool lit = lighting.enable && !framebuffer.color_unused;
-        variant = kind * 2 + (framebuffer.depth_from_viewport ? 0u : 1u) +
-                  (lit ? 0u : STAND_IN_LIT_VARIANTS);
-        config.stage_count.y = static_cast<s32>(rate_log2);
-    }
 
     using Scissor = Pica::RasterizerRegs::ScissorMode;
     const Scissor scissor = framebuffer.scissor_test_mode.Value();
@@ -406,13 +554,34 @@ bool StandIn::Configure(const FSConfig& fs, const Pica::Shader::UserConfig& user
     if (framebuffer.color_unused) {
         // Nobody reads the colour (FSConfig::KeepDepthOnly): the fragment is placed and given
         // its depth, no more
+        variant =
+            kind * 2 + (framebuffer.depth_from_viewport ? 0u : 1u) + STAND_IN_LIT_VARIANTS;
+        config.stage_count.y = static_cast<s32>(rate_log2);
         config.frame.x = AlphaTestMask(Pica::FramebufferRegs::CompareFunc::Always);
         return true;
     }
     config.frame.x = AlphaTestMask(framebuffer.alpha_test_func.Value());
     if (texture.fog_mode == Pica::TexturingRegs::FogMode::Fog) {
         config.frame.w = texture.fog_flip ? 2 : 1;
+    } else if (texture.fog_mode == Pica::TexturingRegs::FogMode::Gas) {
+        config.frame.w = 3;
     }
+    using LogicOp = Pica::FramebufferRegs::LogicOp;
+    switch (framebuffer.logic_op.Value()) {
+    case LogicOp::Clear:
+        config.stage_count.z = 1;
+        break;
+    case LogicOp::Set:
+        config.stage_count.z = 2;
+        break;
+    case LogicOp::CopyInverted:
+        config.stage_count.z = 3;
+        break;
+    default:
+        config.stage_count.z = 0;
+        break;
+    }
+    config.stage_count.w = static_cast<s32>(texture.own_pixel.Value());
 
     // A bit for each unit something takes
     u32 units_taken = 0;
@@ -651,12 +820,16 @@ bool StandIn::Configure(const FSConfig& fs, const Pica::Shader::UserConfig& user
         if (lighting.config == LightingRegs::LightingConfig::Config7) {
             flags |= LIGHTING_TANGENT;
         }
-        using Bump = LightingRegs::LightingBumpMode;
-        const Bump bump = lighting.bump_mode.Value();
-        if (bump == Bump::NormalMap || bump == Bump::TangentMap) {
-            config.lighting.y = bump == Bump::NormalMap ? 1 : 2;
-            config.lighting.z = static_cast<s32>(lighting.bump_selector.Value());
-            units_taken |= 1u << lighting.bump_selector;
+        if (user.use_custom_normal) {
+            config.lighting.y = 3;
+        } else {
+            using Bump = LightingRegs::LightingBumpMode;
+            const Bump bump = lighting.bump_mode.Value();
+            if (bump == Bump::NormalMap || bump == Bump::TangentMap) {
+                config.lighting.y = bump == Bump::NormalMap ? 1 : 2;
+                config.lighting.z = static_cast<s32>(lighting.bump_selector.Value());
+                units_taken |= 1u << lighting.bump_selector;
+            }
         }
         // With lighting on and no light left there is still the scene's ambient colour: the
         // shader goes through no light then, which it does for a count below zero as well
@@ -664,9 +837,72 @@ bool StandIn::Configure(const FSConfig& fs, const Pica::Shader::UserConfig& user
         config.lighting.w = flags;
     }
 
-    if ((units_taken & 8u) != 0 && fs.proctex.enable) {
-        return false;
+    const bool uses_proctex = (units_taken & 8u) != 0 && fs.proctex.enable != 0;
+    if (uses_proctex) {
+        const auto& pt = fs.proctex;
+        const s32 coord = pt.coord < 3 ? static_cast<s32>(pt.coord.Value()) : 0;
+        config.proctex_0.x = 1 | (coord << 1) | (pt.separate_alpha ? 8 : 0) |
+                             (pt.noise_enable ? 16 : 0);
+        config.proctex_0.y = static_cast<s32>(pt.u_clamp.Value()) |
+                             (static_cast<s32>(pt.v_clamp.Value()) << 4) |
+                             (static_cast<s32>(pt.u_shift.Value()) << 8) |
+                             (static_cast<s32>(pt.v_shift.Value()) << 10);
+        config.proctex_0.z = static_cast<s32>(pt.color_combiner.Value()) |
+                             (static_cast<s32>(pt.alpha_combiner.Value()) << 4) |
+                             (static_cast<s32>(pt.lut_filter.Value()) << 8);
+        config.proctex_0.w = pt.lut_width;
+        config.proctex_1 =
+            Common::Vec4i{pt.lut_offset0, pt.lut_offset1, pt.lut_offset2, pt.lut_offset3};
+        config.proctex_2 = Common::Vec4f{
+            std::max(0.0f, static_cast<f32>(pt.lod_min)),
+            std::min(7.0f, static_cast<f32>(pt.lod_max)),
+            0.0f,
+            0.0f,
+        };
     }
+
+    const bool rgb_blend_emul = framebuffer.requested_rgb_blend.RequiresMinMaxEmulation();
+    const bool alpha_blend_emul = framebuffer.requested_alpha_blend.RequiresMinMaxEmulation();
+    const bool uses_blend_emul = rgb_blend_emul || alpha_blend_emul;
+    if (uses_blend_emul) {
+        const auto encode_eq = [](Pica::FramebufferRegs::BlendEquation eq) -> s32 {
+            return eq == Pica::FramebufferRegs::BlendEquation::Min ? 1 : 2;
+        };
+        if (rgb_blend_emul) {
+            config.blend.x = encode_eq(framebuffer.requested_rgb_blend.eq);
+            config.blend.y = static_cast<s32>(framebuffer.requested_rgb_blend.src_factor) |
+                             (static_cast<s32>(framebuffer.requested_rgb_blend.dst_factor) << 8);
+        }
+        if (alpha_blend_emul) {
+            config.blend.z = encode_eq(framebuffer.requested_alpha_blend.eq);
+            config.blend.w = static_cast<s32>(framebuffer.requested_alpha_blend.src_factor) |
+                             (static_cast<s32>(framebuffer.requested_alpha_blend.dst_factor) << 8);
+        }
+    }
+
+    const bool lit = lighting.enable != 0;
+    const bool uses_own_pixel = texture.own_pixel != 0;
+    const bool uses_custom_normal = user.use_custom_normal != 0 && lit;
+    if (framebuffer.shadow_rendering) {
+        variant = STAND_IN_SHADOW_BASE + kind;
+    } else if (uses_own_pixel) {
+        variant = (lit || uses_proctex) ? STAND_IN_OWN_PIXEL_FULL_VARIANT
+                                        : STAND_IN_OWN_PIXEL_FAST_VARIANT;
+    } else if (uses_blend_emul) {
+        variant = (!lit && !uses_proctex && kind == 0) ? STAND_IN_BLEND_FAST_VARIANT
+                                                       : (STAND_IN_BLEND_FULL_BASE + kind);
+    } else if (uses_custom_normal) {
+        variant = STAND_IN_CUSTOM_NORMAL_VARIANT;
+    } else if (uses_proctex) {
+        variant = (!lit && kind == 0) ? STAND_IN_PROCTEX_UNLIT_VARIANT
+                                      : (STAND_IN_PROCTEX_LIT_BASE + kind);
+    } else {
+        // Hot common path: 6 lit + 6 unlit plain variants with zero extra register pressure.
+        variant = kind * 2 + (framebuffer.depth_from_viewport ? 0u : 1u) +
+                  (lit ? 0u : STAND_IN_LIT_VARIANTS);
+    }
+    config.stage_count.y =
+        static_cast<s32>(variant < STAND_IN_COARSE_VARIANTS ? rate_log2 : 0u);
 
     // The texture units that are taken: how each is sampled
     for (u32 unit = 0; unit < 3; unit++) {
@@ -695,6 +931,12 @@ bool StandIn::Configure(const FSConfig& fs, const Pica::Shader::UserConfig& user
     config.units[0].w = texture.shadow_texture_orthographic ? 1 : 0;
     config.units[2].w = texture.texture2_use_coord1 ? 1 : 0;
     return true;
+}
+
+bool StandIn::Configure(const FSConfig& fs, const Pica::Shader::UserConfig& user,
+                        TextureType bound_to_unit_0, u32 rate_log2, StandInConfig& config,
+                        u32& variant) {
+    return StandInConfigure(fs, user, bound_to_unit_0, rate_log2, config, variant);
 }
 
 } // namespace Vulkan

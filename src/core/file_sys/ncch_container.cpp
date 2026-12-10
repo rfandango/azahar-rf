@@ -5,20 +5,24 @@
 #include <cstring>
 #include <memory>
 #include <span>
+#include <sstream>
 #include <cryptopp/aes.h>
 #include <cryptopp/modes.h>
 #include <cryptopp/sha.h>
 #include "common/common_types.h"
 #include "common/file_derived.h"
 #include "common/logging/log.h"
+#include "common/settings.h"
 #include "common/tar_file.h"
 #include "core/core.h"
+#include "core/file_sys/bundled_mods.h"
 #include "core/file_sys/layered_fs.h"
 #include "core/file_sys/ncch_container.h"
 #include "core/file_sys/patch.h"
 #include "core/file_sys/seed_db.h"
 #include "core/hw/aes/key.h"
 #include "core/hw/unique_data.h"
+#include "core/loader/boot_code.h"
 #include "core/loader/loader.h"
 
 namespace FileSys {
@@ -33,6 +37,46 @@ u64 GetModId(u64 program_id) {
     }
     return program_id;
 }
+
+namespace {
+
+/// Enabled managed external mod folders for a game: (mod_id, full directory path with trailing '/')
+std::vector<std::pair<std::string, std::string>> GetEnabledExternalModDirs(u64 program_id) {
+    std::vector<std::pair<std::string, std::string>> dirs;
+    const std::string& raw = Settings::values.external_mods.GetValue();
+    if (raw.empty()) {
+        return dirs;
+    }
+    const std::string base =
+        fmt::format("{}mods/{:016X}/external/", FileUtil::GetUserPath(FileUtil::UserPath::LoadDir),
+                    GetModId(program_id));
+    std::istringstream ss{raw};
+    for (std::string id; std::getline(ss, id, '+');) {
+        if (id.empty() || id.find('/') != std::string::npos || id.find('\\') != std::string::npos ||
+            id.find("..") != std::string::npos) {
+            continue;
+        }
+        std::string dir = base + id + "/";
+        if (FileUtil::Exists(dir)) {
+            dirs.emplace_back(std::move(id), std::move(dir));
+        }
+    }
+    return dirs;
+}
+
+bool StretchesOverlap(const std::vector<std::pair<u32, u32>>& a,
+                      const std::vector<std::pair<u32, u32>>& b) {
+    for (const auto& [a_at, a_size] : a) {
+        for (const auto& [b_at, b_size] : b) {
+            if (a_at < b_at + b_size && b_at < a_at + a_size) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+} // namespace
 
 /**
  * Get the decompressed size of an LZSS compressed ExeFS file
@@ -310,15 +354,18 @@ Loader::ResultStatus NCCHContainer::Load() {
             const auto mods_path =
                 fmt::format("{}mods/{:016X}/", FileUtil::GetUserPath(FileUtil::UserPath::LoadDir),
                             GetModId(ncch_header.program_id));
-            const std::array<std::string, 2> exheader_override_paths{{
-                mods_path + "exheader.bin",
-                filepath + ".exheader",
-            }};
+            std::vector<std::string> exheader_override_paths;
+            for (const auto& [id, mod_dir] : GetEnabledExternalModDirs(ncch_header.program_id)) {
+                exheader_override_paths.push_back(mod_dir + "exheader.bin");
+            }
+            exheader_override_paths.push_back(mods_path + "exheader.bin");
+            exheader_override_paths.push_back(filepath + ".exheader");
 
-            bool has_exheader_override = false;
+            has_exheader_override = false;
             for (const auto& path : exheader_override_paths) {
                 FileUtil::IOFile exheader_override_file{path, "rb"};
                 if (read_exheader(&exheader_override_file)) {
+                    LOG_INFO(Service_FS, "Loading override exheader from {}", path);
                     has_exheader_override = true;
                     break;
                 }
@@ -526,12 +573,91 @@ Loader::ResultStatus NCCHContainer::LoadSectionExeFS(const char* name, std::vect
     return Loader::ResultStatus::ErrorNotUsed;
 }
 
-Loader::ResultStatus NCCHContainer::ApplyCodePatch(std::vector<u8>& code) const {
+Loader::ResultStatus NCCHContainer::ApplyCodePatch(std::vector<u8>& code,
+                                                   CodePatchInfo* info) const {
     struct PatchLocation {
         std::string path;
-        Loader::ResultStatus (*patch_fn)(const std::vector<u8>& patch, std::vector<u8>& code);
+        bool is_bps;
+        std::string label;
     };
 
+    bool any_applied = false;
+    bool used_bps = false;
+    std::vector<std::pair<u32, u32>> ips_stretches;
+    std::vector<std::string> applied_names;
+
+    const auto try_apply_from_list = [&](const std::vector<PatchLocation>& locations) {
+        for (const PatchLocation& loc : locations) {
+            FileUtil::IOFile patch_file{loc.path, "rb"};
+            if (!patch_file) {
+                continue;
+            }
+
+            std::vector<u8> patch(patch_file.GetSize());
+            if (patch_file.ReadBytes(patch.data(), patch.size()) != patch.size()) {
+                return Loader::ResultStatus::ErrorPatches;
+            }
+
+            if (loc.is_bps) {
+                if (any_applied) {
+                    LOG_WARNING(Service_FS,
+                                "Skipping BPS code patch {} because another code patch was "
+                                "already applied",
+                                loc.path);
+                    BundledMods::AddNotice(fmt::format(
+                        "External mod {} was skipped because another code patch is already active.",
+                        loc.label));
+                    return Loader::ResultStatus::ErrorNotUsed;
+                }
+                LOG_INFO(Service_FS, "File {} patching code.bin (BPS)", loc.path);
+                const auto res = Patch::ApplyBpsPatch(patch, code);
+                if (res != Loader::ResultStatus::Success) {
+                    return res;
+                }
+                any_applied = true;
+                used_bps = true;
+                applied_names.push_back(loc.label);
+                return Loader::ResultStatus::Success;
+            }
+
+            const auto stretches = Loader::BootCode::IpsStretches(patch);
+            if (!ips_stretches.empty() && StretchesOverlap(ips_stretches, stretches)) {
+                LOG_WARNING(Service_FS,
+                            "Skipping IPS code patch {} because it overlaps an earlier code patch",
+                            loc.path);
+                BundledMods::AddNotice(fmt::format(
+                    "External mod {} was skipped because it patches the same code as another mod.",
+                    loc.label));
+                return Loader::ResultStatus::ErrorNotUsed;
+            }
+            LOG_INFO(Service_FS, "File {} patching code.bin (IPS)", loc.path);
+            const auto res = Patch::ApplyIpsPatch(patch, code);
+            if (res != Loader::ResultStatus::Success) {
+                return res;
+            }
+            ips_stretches.insert(ips_stretches.end(), stretches.begin(), stretches.end());
+            any_applied = true;
+            applied_names.push_back(loc.label);
+            return Loader::ResultStatus::Success;
+        }
+        return Loader::ResultStatus::ErrorNotUsed;
+    };
+
+    // 1. Enabled managed external mods (in order, stacking non-overlapping patches)
+    for (const auto& [id, mod_dir] : GetEnabledExternalModDirs(ncch_header.program_id)) {
+        const std::vector<PatchLocation> mod_locations{
+            {mod_dir + "exefs/code.ips", false, id},
+            {mod_dir + "exefs/code.bps", true, id},
+            {mod_dir + "code.ips", false, id},
+            {mod_dir + "code.bps", true, id},
+        };
+        const auto res = try_apply_from_list(mod_locations);
+        if (res != Loader::ResultStatus::Success && res != Loader::ResultStatus::ErrorNotUsed) {
+            return res;
+        }
+    }
+
+    // 2. Legacy load/mods/<TID>/, Luma, and sidecar .exefsdir/ locations
     const auto mods_path =
         fmt::format("{}mods/{:016X}/", FileUtil::GetUserPath(FileUtil::UserPath::LoadDir),
                     GetModId(ncch_header.program_id));
@@ -549,33 +675,28 @@ Loader::ResultStatus NCCHContainer::ApplyCodePatch(std::vector<u8>& code) const 
             fmt::format("{}luma/titles/{:016X}/code.ips",
                         FileUtil::GetUserPath(FileUtil::UserPath::SDMCDir), ncch_header.program_id);
     }
-    const std::array<PatchLocation, 7> patch_paths{{
-        {mods_path + "exefs/code.ips", Patch::ApplyIpsPatch},
-        {mods_path + "exefs/code.bps", Patch::ApplyBpsPatch},
-        {mods_path + "code.ips", Patch::ApplyIpsPatch},
-        {mods_path + "code.bps", Patch::ApplyBpsPatch},
-        {luma_ips_location, Patch::ApplyIpsPatch},
-        {filepath + ".exefsdir/code.ips", Patch::ApplyIpsPatch},
-        {filepath + ".exefsdir/code.bps", Patch::ApplyBpsPatch},
-    }};
-
-    for (const PatchLocation& info : patch_paths) {
-        FileUtil::IOFile patch_file{info.path, "rb"};
-        if (!patch_file)
-            continue;
-
-        std::vector<u8> patch(patch_file.GetSize());
-        if (patch_file.ReadBytes(patch.data(), patch.size()) != patch.size())
-            return Loader::ResultStatus::ErrorPatches;
-
-        LOG_INFO(Service_FS, "File {} patching code.bin", info.path);
-        auto patch_result = info.patch_fn(patch, code);
-        if (patch_result != Loader::ResultStatus::Success)
-            return patch_result;
-
-        return Loader::ResultStatus::Success;
+    const std::vector<PatchLocation> legacy_locations{
+        {mods_path + "exefs/code.ips", false, "load/mods"},
+        {mods_path + "exefs/code.bps", true, "load/mods"},
+        {mods_path + "code.ips", false, "load/mods"},
+        {mods_path + "code.bps", true, "load/mods"},
+        {luma_ips_location, false, "luma"},
+        {filepath + ".exefsdir/code.ips", false, "exefsdir"},
+        {filepath + ".exefsdir/code.bps", true, "exefsdir"},
+    };
+    const auto legacy_res = try_apply_from_list(legacy_locations);
+    if (legacy_res != Loader::ResultStatus::Success &&
+        legacy_res != Loader::ResultStatus::ErrorNotUsed) {
+        return legacy_res;
     }
-    return Loader::ResultStatus::ErrorNotUsed;
+
+    if (info != nullptr) {
+        info->applied = any_applied;
+        info->used_bps = used_bps;
+        info->ips_stretches = std::move(ips_stretches);
+        info->applied_names = std::move(applied_names);
+    }
+    return any_applied ? Loader::ResultStatus::Success : Loader::ResultStatus::ErrorNotUsed;
 }
 
 Loader::ResultStatus NCCHContainer::LoadOverrideExeFSSection(const char* name,
@@ -597,11 +718,14 @@ Loader::ResultStatus NCCHContainer::LoadOverrideExeFSSection(const char* name,
     const auto mods_path =
         fmt::format("{}mods/{:016X}/", FileUtil::GetUserPath(FileUtil::UserPath::LoadDir),
                     GetModId(ncch_header.program_id));
-    const std::array<std::string, 3> override_paths{{
-        mods_path + "exefs/" + override_name,
-        mods_path + override_name,
-        filepath + ".exefsdir/" + override_name,
-    }};
+    std::vector<std::string> override_paths;
+    for (const auto& [id, mod_dir] : GetEnabledExternalModDirs(ncch_header.program_id)) {
+        override_paths.push_back(mod_dir + "exefs/" + override_name);
+        override_paths.push_back(mod_dir + override_name);
+    }
+    override_paths.push_back(mods_path + "exefs/" + override_name);
+    override_paths.push_back(mods_path + override_name);
+    override_paths.push_back(filepath + ".exefsdir/" + override_name);
 
     for (const auto& path : override_paths) {
         FileUtil::IOFile section_file(path, "rb");
@@ -613,6 +737,9 @@ Loader::ResultStatus NCCHContainer::LoadOverrideExeFSSection(const char* name,
             section_file.Seek(0, SEEK_SET);
             if (section_file.ReadBytes(buffer.data(), section_size) == section_size) {
                 LOG_WARNING(Service_FS, "File {} overriding built-in ExeFS file", path);
+                if (std::strcmp(name, ".code") == 0) {
+                    has_code_override = true;
+                }
                 return Loader::ResultStatus::Success;
             }
         }
@@ -659,17 +786,24 @@ Loader::ResultStatus NCCHContainer::ReadRomFS(std::shared_ptr<RomFSReader>& romf
         std::make_shared<DirectRomFSReader>(std::make_unique<FileUtil::SubIOFile>(
             std::move(romfs_file_inner), romfs_offset, romfs_size));
 
-    const auto path =
-        fmt::format("{}mods/{:016X}/", FileUtil::GetUserPath(FileUtil::UserPath::LoadDir),
-                    GetModId(ncch_header.program_id));
-    if (!is_proto && use_layered_fs &&
-        (FileUtil::Exists(path + "romfs/") || FileUtil::Exists(path + "romfs_ext/"))) {
-
-        romfs_file = std::make_shared<LayeredFS>(std::move(direct_romfs), path + "romfs/",
-                                                 path + "romfs_ext/");
-    } else {
-        romfs_file = std::move(direct_romfs);
+    std::shared_ptr<RomFSReader> current_romfs = std::move(direct_romfs);
+    if (!is_proto && use_layered_fs) {
+        const auto path =
+            fmt::format("{}mods/{:016X}/", FileUtil::GetUserPath(FileUtil::UserPath::LoadDir),
+                        GetModId(ncch_header.program_id));
+        if (FileUtil::Exists(path + "romfs/") || FileUtil::Exists(path + "romfs_ext/")) {
+            current_romfs = std::make_shared<LayeredFS>(std::move(current_romfs), path + "romfs/",
+                                                        path + "romfs_ext/");
+        }
+        for (const auto& [id, mod_dir] : GetEnabledExternalModDirs(ncch_header.program_id)) {
+            if (FileUtil::Exists(mod_dir + "romfs/") || FileUtil::Exists(mod_dir + "romfs_ext/")) {
+                LOG_INFO(Service_FS, "Layering external mod {} RomFS", id);
+                current_romfs = std::make_shared<LayeredFS>(
+                    std::move(current_romfs), mod_dir + "romfs/", mod_dir + "romfs_ext/");
+            }
+        }
     }
+    romfs_file = std::move(current_romfs);
 
     return Loader::ResultStatus::Success;
 }
@@ -696,16 +830,23 @@ Loader::ResultStatus NCCHContainer::DumpRomFS(const std::string& target_path) {
 }
 
 Loader::ResultStatus NCCHContainer::ReadOverrideRomFS(std::shared_ptr<RomFSReader>& romfs_file) {
-    // Check for RomFS overrides
-    std::string split_filepath = filepath + ".romfs";
-    if (FileUtil::Exists(split_filepath)) {
-        std::unique_ptr<FileUtil::IOFileBase> romfs_file_inner =
-            std::make_unique<FileUtil::IOFile>(split_filepath, "rb");
-        if (romfs_file_inner->IsOpen()) {
-            LOG_WARNING(Service_FS, "File {} overriding built-in RomFS; LayeredFS not enabled",
-                        split_filepath);
-            romfs_file = std::make_shared<DirectRomFSReader>(std::move(romfs_file_inner));
-            return Loader::ResultStatus::Success;
+    // Check for RomFS overrides in enabled external mods first, then sidecar .romfs
+    std::vector<std::string> override_paths;
+    for (const auto& [id, mod_dir] : GetEnabledExternalModDirs(ncch_header.program_id)) {
+        override_paths.push_back(mod_dir + "romfs.bin");
+    }
+    override_paths.push_back(filepath + ".romfs");
+
+    for (const auto& split_filepath : override_paths) {
+        if (FileUtil::Exists(split_filepath)) {
+            std::unique_ptr<FileUtil::IOFileBase> romfs_file_inner =
+                std::make_unique<FileUtil::IOFile>(split_filepath, "rb");
+            if (romfs_file_inner->IsOpen()) {
+                LOG_WARNING(Service_FS, "File {} overriding built-in RomFS; LayeredFS not enabled",
+                            split_filepath);
+                romfs_file = std::make_shared<DirectRomFSReader>(std::move(romfs_file_inner));
+                return Loader::ResultStatus::Success;
+            }
         }
     }
 

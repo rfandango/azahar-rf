@@ -40,7 +40,10 @@ enum class StringSetting(
     NETWORK_TOKEN(SettingKeys.network_token(), CitraSettings.SECTION_NETWORK, ""),
 
     // The built-in frame-rate mod chosen for a game on its Mods screen (per game only)
-    FPS_MOD(SettingKeys.fps_mod(), CitraSettings.SECTION_MODS, "");
+    FPS_MOD(SettingKeys.fps_mod(), CitraSettings.SECTION_MODS, ""),
+
+    // Managed external mod folders enabled for a game on its Mods screen (per game only)
+    EXTERNAL_MODS(SettingKeys.external_mods(), CitraSettings.SECTION_MODS, "");
 
     override fun valueFromString(string: String) = string
 
@@ -63,8 +66,9 @@ enum class StringSetting(
             CAMERA_OUTER_LEFT_CONFIG,
             CAMERA_OUTER_RIGHT_NAME,
             CAMERA_OUTER_RIGHT_CONFIG,
-            // (A mod is put in when the game starts)
-            FPS_MOD
+            // (Mods are put in when the game starts)
+            FPS_MOD,
+            EXTERNAL_MODS
         )
 
         fun from(key: String): StringSetting? = StringSetting.values().firstOrNull { it.key == key }

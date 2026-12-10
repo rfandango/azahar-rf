@@ -10,8 +10,8 @@
 //
 // Without a #version line: whoever compiles it puts that before the text, and these:
 //   TEX0_KIND     what texture unit 0 is declared as: 0 a 2D texture, 1 a shadow map, 2 a cube map
-//   WRITES_DEPTH  1: the shader sets the depth (W-buffering, or a depth range the viewport cannot
-//                 take); 0: the depth is the rasterizer's
+//   WRITES_DEPTH  2: unified (depth_from_viewport or shader depth); 1: the shader sets the depth
+//                 (W-buffering, or a depth range the viewport cannot take); 0: the rasterizer's
 //   BARYCENTRIC   1: the quaternions of the three vertices come as they are and are put together
 //                 here; 0: the stage before did that
 //   REAL_BRANCHES 1: what depends on the configuration is branched on, not worked out both ways
@@ -20,6 +20,10 @@
 //   LIT           0: for draws without lighting: nothing of it is in the shader
 //   HALF          1: colours (texels, the combiner's values, the sums of lighting) are kept at
 //                 half precision, which holds a byte of a colour with room to spare
+//   PROCTEX       1: enables procedural texture (texture unit 3) evaluation
+//   OWN_PIXEL     1: enables subpassLoad(own_color) for units reading the colour target in place
+//   BLEND_EMUL    1: enables min/max blend factor emulation using tex_color (set 1, binding 3)
+//   CUSTOM_NORMAL 1: enables custom texture-pack normal map sampling from tex_normal (set 2, binding 1)
 // The last two are for the GPU's sake: how many fragments it shades at a time goes by the
 // registers a shader takes, of which a value at half precision takes half and lighting about as
 // many as everything else together (an Adreno 650 shades 4 at a time with both off, 8 with HALF
@@ -43,6 +47,21 @@
 #endif
 #ifndef HALF
 #define HALF 0
+#endif
+#ifndef PROCTEX
+#define PROCTEX 0
+#endif
+#ifndef OWN_PIXEL
+#define OWN_PIXEL 0
+#endif
+#ifndef BLEND_EMUL
+#define BLEND_EMUL 0
+#endif
+#ifndef CUSTOM_NORMAL
+#define CUSTOM_NORMAL 0
+#endif
+#ifndef FAST_STAND_IN
+#define FAST_STAND_IN 0
 #endif
 #if HALF
 #define MED mediump
@@ -139,7 +158,7 @@ layout (set = 0, binding = 2, std140) uniform fs_data {
     // x: the comparisons of the alpha with its reference that pass (1 less, 2 equal, 4 greater);
     // y: the depth, 0 the rasterizer's, 1 the vertex stage's (W-buffering), 2 by scale and offset;
     // z: the scissor test, 0 none, 1 drops what is inside, 2 what is outside;
-    // w: fog, 0 none, 1 by the depth, 2 by one minus it
+    // w: fog, 0 none, 1 by the depth, 2 by one minus it, 3 gas (transparent early return)
     ivec4 si_frame;
     // A texture unit. x: 0 not sampled, 1 its only level, 2 the GPU's level with the bias, 3 the
     // level by the PICA's formula, 4 (unit 0) projected; y: 1 the border colour outside 0..1 in
@@ -160,12 +179,32 @@ layout (set = 0, binding = 2, std140) uniform fs_data {
     // A light. x: which of the PICA's; y: bits, see LIGHT_ below
     ivec4 si_lights[NUM_LIGHTS];
     // x: the stages gone through; y: the draw is shaded once for a square of 1, 2 or 4 pixels a
-    // side (0, 1, 2): the level of detail of its textures goes by pixels all the same
+    // side (0, 1, 2): the level of detail of its textures goes by pixels all the same;
+    // z: emulated logic op (0 copy/noop, 1 clear, 2 set, 3 copy inverted);
+    // w: bitmask of texture units (0..2) reading own_color via subpassLoad
     ivec4 si_stage_count;
     Stage si_stages[NUM_TEV_STAGES];
+    // Procedural texture (used when PROCTEX == 1).
+    // si_proctex_0: x = enable | (coord << 1) | (separate_alpha << 3) | (noise_enable << 4),
+    //               y = u_clamp | (v_clamp << 4) | (u_shift << 8) | (v_shift << 10),
+    //               z = color_combiner | (alpha_combiner << 4) | (lut_filter << 8),
+    //               w = lut_width
+    // si_proctex_1: lut_offset0..3
+    // si_proctex_2: x = lod_min, y = lod_max
+    ivec4 si_proctex_0;
+    ivec4 si_proctex_1;
+    vec4 si_proctex_2;
+    // Min/max blend emulation (used when BLEND_EMUL == 1).
+    // x: rgb eq (0 none, 1 min, 2 max); y: rgb src_factor | (dst_factor << 8);
+    // z: alpha eq (0 none, 1 min, 2 max); w: alpha src_factor | (dst_factor << 8)
+    ivec4 si_blend;
 };
 
 layout (set = 0, binding = 3) uniform samplerBuffer texture_buffer_lut_lf;
+#if PROCTEX
+layout (set = 0, binding = 4) uniform samplerBuffer texture_buffer_lut_rg;
+layout (set = 0, binding = 5) uniform samplerBuffer texture_buffer_lut_rgba;
+#endif
 
 #if TEX0_KIND == 1
 layout (set = 1, binding = 0) uniform usampler2D tex0;
@@ -176,9 +215,18 @@ layout (set = 1, binding = 0) uniform sampler2D tex0;
 #endif
 layout (set = 1, binding = 1) uniform sampler2D tex1;
 layout (set = 1, binding = 2) uniform sampler2D tex2;
+#if BLEND_EMUL
+layout (set = 1, binding = 3) uniform sampler2D tex_color;
+#endif
 
 #if SHADOW_TARGET
 layout (set = 2, binding = 0, r32ui) uniform uimage2D shadow_buffer;
+#endif
+#if CUSTOM_NORMAL
+layout (set = 2, binding = 1) uniform sampler2D tex_normal;
+#endif
+#if OWN_PIXEL
+layout (input_attachment_index = 0, set = 2, binding = 2) uniform subpassInput own_color;
 #endif
 
 const int LIGHTING_RENORM = 1;
@@ -248,9 +296,18 @@ bool OnBorder(int unit, vec2 coord) {
 }
 
 MED vec4 Sample2D(sampler2D tex, int unit, vec2 coord) {
+#if OWN_PIXEL
+    BRANCH if ((si_stage_count.w & (1 << unit)) != 0) {
+        return subpassLoad(own_color);
+    }
+#endif
     ivec4 how = si_units[unit];
     MED vec4 texel = vec4(0.0);
     BRANCH if (how.x != 0) {
+#if FAST_STAND_IN
+        vec2 at = how.z != 0 ? vec2(coord.x, 1.0 - coord.y) : coord;
+        texel = texture(tex, at);
+#else
         if (OnBorder(unit, coord)) {
             texel = tex_border_color[unit];
         } else {
@@ -265,6 +322,7 @@ MED vec4 Sample2D(sampler2D tex, int unit, vec2 coord) {
                                        float(si_stage_count.y));
             }
         }
+#endif
     }
     return texel;
 }
@@ -318,6 +376,11 @@ MED vec4 SampleUnit0() {
 }
 #else
 MED vec4 SampleUnit0() {
+#if OWN_PIXEL
+    BRANCH if ((si_stage_count.w & 1) != 0) {
+        return subpassLoad(own_color);
+    }
+#endif
     MED vec4 texel;
     BRANCH if (si_units[0].x == 4) {
         if (OnBorder(0, texcoord0)) {
@@ -331,6 +394,214 @@ MED vec4 SampleUnit0() {
         texel = Sample2D(tex0, 0, texcoord0);
     }
     return texel;
+}
+#endif
+
+#if PROCTEX
+float ProcTexLookupLUT(int offset, float coord) {
+    coord *= 128.0;
+    float index_i = clamp(floor(coord), 0.0, 127.0);
+    float index_f = coord - index_i;
+    vec2 entry = texelFetch(texture_buffer_lut_rg, int(index_i) + offset).rg;
+    return clamp(fma(entry.g, index_f, entry.r), 0.0, 1.0);
+}
+
+int ProcTexNoiseRand1D(int v) {
+    const int table[16] = int[16](0, 4, 10, 8, 4, 9, 7, 12, 5, 15, 13, 14, 11, 15, 2, 11);
+    return (((v % 9 + 2) * 3) & 0xF) ^ table[(v / 9) & 0xF];
+}
+
+float ProcTexNoiseRand2D(vec2 point) {
+    const int table[16] = int[16](10, 2, 15, 8, 0, 7, 4, 5, 5, 13, 2, 6, 13, 9, 3, 14);
+    int u2 = ProcTexNoiseRand1D(int(point.x));
+    int v2 = ProcTexNoiseRand1D(int(point.y));
+    v2 += ((u2 & 3) == 1) ? 4 : 0;
+    v2 ^= (u2 & 1) * 6;
+    v2 += 10 + u2;
+    v2 &= 0xF;
+    v2 ^= table[u2];
+    return fma(float(v2), 2.0 / 15.0, -1.0);
+}
+
+float ProcTexNoiseCoef(vec2 x) {
+    vec2 grid = 9.0 * proctex_noise_f * abs(x + proctex_noise_p);
+    vec2 point = floor(grid);
+    vec2 frac = grid - point;
+
+    float g0 = ProcTexNoiseRand2D(point) * (frac.x + frac.y);
+    float g1 = ProcTexNoiseRand2D(point + vec2(1.0, 0.0)) * (frac.x + frac.y - 1.0);
+    float g2 = ProcTexNoiseRand2D(point + vec2(0.0, 1.0)) * (frac.x + frac.y - 1.0);
+    float g3 = ProcTexNoiseRand2D(point + vec2(1.0, 1.0)) * (frac.x + frac.y - 2.0);
+
+    float x_noise = ProcTexLookupLUT(proctex_noise_lut_offset, frac.x);
+    float y_noise = ProcTexLookupLUT(proctex_noise_lut_offset, frac.y);
+    float x0 = mix(g0, g1, x_noise);
+    float x1 = mix(g2, g3, x_noise);
+    return mix(x0, x1, y_noise);
+}
+
+float ProcTexShiftOffset(float v, int mode, int clamp_mode) {
+    if (mode == 0) {
+        return 0.0;
+    }
+    float offset = clamp_mode == 3 ? 1.0 : 0.5;
+    int iv = int(v);
+    int odd = mode == 1 ? ((iv / 2) % 2) : (((iv + 1) / 2) % 2);
+    return offset * float(odd);
+}
+
+float ProcTexClampCoord(float x, int mode) {
+    if (mode == 0) {
+        return x > 1.0 ? 0.0 : x;
+    } else if (mode == 1) {
+        return min(x, 1.0);
+    } else if (mode == 2) {
+        return fract(x);
+    } else if (mode == 3) {
+        return (int(x) % 2) == 0 ? fract(x) : 1.0 - fract(x);
+    } else if (mode == 4) {
+        return x > 0.5 ? 1.0 : 0.0;
+    }
+    return min(x, 1.0);
+}
+
+float ProcTexCombine(int combiner, float u, float v) {
+    if (combiner == 0) {
+        return u;
+    } else if (combiner == 1) {
+        return u * u;
+    } else if (combiner == 2) {
+        return v;
+    } else if (combiner == 3) {
+        return v * v;
+    } else if (combiner == 4) {
+        return (u + v) * 0.5;
+    } else if (combiner == 5) {
+        return (u * u + v * v) * 0.5;
+    } else if (combiner == 6) {
+        return min(sqrt(u * u + v * v), 1.0);
+    } else if (combiner == 7) {
+        return min(u, v);
+    } else if (combiner == 8) {
+        return max(u, v);
+    } else if (combiner == 9) {
+        return min(((u + v) * 0.5 + sqrt(u * u + v * v)) * 0.5, 1.0);
+    }
+    return 0.0;
+}
+
+MED vec4 SampleProcTexColor(float lut_coord, int level, int base_width, bool linear) {
+    int lut_width = base_width >> level;
+    int lut_offset;
+    if (level == 0) {
+        lut_offset = si_proctex_1.x;
+    } else if (level == 1) {
+        lut_offset = si_proctex_1.y;
+    } else if (level == 2) {
+        lut_offset = si_proctex_1.z;
+    } else if (level == 3) {
+        lut_offset = si_proctex_1.w;
+    } else if (level == 4) {
+        lut_offset = 0xF0;
+    } else if (level == 5) {
+        lut_offset = 0xF8;
+    } else if (level == 6) {
+        lut_offset = 0xFC;
+    } else {
+        lut_offset = 0xFE;
+    }
+    lut_coord *= float(lut_width - 1);
+    if (linear) {
+        int lut_index_i = int(lut_coord) + lut_offset;
+        float lut_index_f = fract(lut_coord);
+        return texelFetch(texture_buffer_lut_rgba, lut_index_i + proctex_lut_offset) +
+               lut_index_f *
+                   texelFetch(texture_buffer_lut_rgba, lut_index_i + proctex_diff_lut_offset);
+    }
+    lut_coord += float(lut_offset);
+    return texelFetch(texture_buffer_lut_rgba, int(round(lut_coord)) + proctex_lut_offset);
+}
+
+MED vec4 ProcTex() {
+    int p0 = si_proctex_0.x;
+    int p1 = si_proctex_0.y;
+    int p2 = si_proctex_0.z;
+    int lut_width = si_proctex_0.w;
+    int coord_sel = (p0 >> 1) & 3;
+    vec2 uv = abs(coord_sel == 0 ? texcoord0 : (coord_sel == 1 ? texcoord1 : texcoord2));
+
+    vec2 duv = max(abs(dFdx(uv)), abs(dFdy(uv)));
+    float lod = 0.0;
+    if (proctex_bias != 0.0) {
+        lod = log2(abs(float(lut_width) * proctex_bias) * (duv.x + duv.y)) -
+              float(si_stage_count.y);
+    }
+    lod = clamp(lod, si_proctex_2.x, si_proctex_2.y);
+
+    int u_clamp = p1 & 15;
+    int v_clamp = (p1 >> 4) & 15;
+    int u_shift_mode = (p1 >> 8) & 3;
+    int v_shift_mode = (p1 >> 10) & 3;
+    float u_shift = ProcTexShiftOffset(uv.y, u_shift_mode, u_clamp);
+    float v_shift = ProcTexShiftOffset(uv.x, v_shift_mode, v_clamp);
+
+    BRANCH if ((p0 & 16) != 0) {
+        uv += proctex_noise_a * ProcTexNoiseCoef(uv);
+        uv = abs(uv);
+    }
+
+    float u = ProcTexClampCoord(uv.x + u_shift, u_clamp);
+    float v = ProcTexClampCoord(uv.y + v_shift, v_clamp);
+
+    float lut_coord = ProcTexLookupLUT(proctex_color_map_offset, ProcTexCombine(p2 & 15, u, v));
+
+    int lut_filter = (p2 >> 8) & 7;
+    bool linear = (lut_filter & 1) != 0;
+    int mip_mode = lut_filter >> 1;
+    MED vec4 final_color;
+    BRANCH if (mip_mode == 0) {
+        final_color = SampleProcTexColor(lut_coord, 0, lut_width, linear);
+    } else BRANCH if (mip_mode == 1) {
+        final_color = SampleProcTexColor(lut_coord, int(round(lod)), lut_width, linear);
+    } else {
+        int lod_i = int(lod);
+        float lod_f = fract(lod);
+        final_color = mix(SampleProcTexColor(lut_coord, lod_i, lut_width, linear),
+                          SampleProcTexColor(lut_coord, lod_i + 1, lut_width, linear), lod_f);
+    }
+
+    BRANCH if ((p0 & 8) != 0) {
+        float final_alpha =
+            ProcTexLookupLUT(proctex_alpha_map_offset, ProcTexCombine((p2 >> 4) & 15, u, v));
+        return vec4(final_color.rgb, final_alpha);
+    }
+    return final_color;
+}
+#endif
+
+#if BLEND_EMUL
+MED vec4 BlendFactorColor(int factor, MED vec4 src, MED vec4 dst) {
+    int kind = factor >> 1;
+    MED vec4 result;
+    if (kind == 0) {
+        result = vec4(0.0);
+    } else if (kind == 1) {
+        result = src;
+    } else if (kind == 2) {
+        result = dst;
+    } else if (kind == 3) {
+        result = src.aaaa;
+    } else if (kind == 4) {
+        result = dst.aaaa;
+    } else if (kind == 5) {
+        result = blend_color;
+    } else {
+        result = blend_color.aaaa;
+    }
+    if ((factor & 1) != 0) {
+        result = vec4(1.0) - result;
+    }
+    return result;
 }
 #endif
 
@@ -402,10 +673,43 @@ MED vec4 primary_fragment_color = vec4(0.0);
 MED vec4 secondary_fragment_color = vec4(0.0);
 
 void Lighting() {
+#if FAST_STAND_IN
+#if BARYCENTRIC
+    vec4 normquat_0 = normquats[0];
+    vec4 normquat_1 = normquats[1];
+    vec4 normquat_2 = normquats[2];
+    normquat_1 = dot(normquat_0, normquat_1) < 0.0 ? -normquat_1 : normquat_1;
+    normquat_2 = dot(normquat_0, normquat_2) < 0.0 ? -normquat_2 : normquat_2;
+    vec4 normquat = normquat_0 * gl_BaryCoordEXT.x +
+                    (normquat_1 * gl_BaryCoordEXT.y + normquat_2 * gl_BaryCoordEXT.z);
+#endif
+    MED vec4 diffuse_sum = vec4(lighting_global_ambient, 1.0);
+    int count = min(si_lighting.x, 3);
+    BRANCH if (count > 0) {
+        vec3 normal = quaternion_rotate(normalize(normquat), vec3(0.0, 0.0, 1.0));
+        for (int i = 0; i < count; i++) {
+            int num = si_lights[i].x;
+            int light = si_lights[i].y;
+            vec3 light_vector = (light & LIGHT_DIRECTIONAL) != 0
+                                    ? light_src[num].position
+                                    : normalize(light_src[num].position + view);
+            float raw_dp = dot(normal, light_vector);
+            float dp = (light & LIGHT_TWO_SIDED) != 0 ? abs(raw_dp) : max(raw_dp, 0.0);
+            diffuse_sum.rgb += light_src[num].diffuse * dp + light_src[num].ambient;
+        }
+    }
+    primary_fragment_color = clamp(diffuse_sum, vec4(0.0), vec4(1.0));
+    secondary_fragment_color = vec4(0.0, 0.0, 0.0, 1.0);
+#else
     int flags = si_lighting.w;
 
     vec3 surface_normal = vec3(0.0, 0.0, 1.0);
     vec3 surface_tangent = vec3(1.0, 0.0, 0.0);
+#if CUSTOM_NORMAL
+    if (si_lighting.y == 3) {
+        surface_normal = texture(tex_normal, texcoord0).rgb * 2.0 - vec3(1.0);
+    } else
+#endif
     if (si_lighting.y != 0) {
         vec3 perturbation = TexelOf(si_lighting.z).rgb * 2.0 - vec3(1.0);
         if (si_lighting.y == 1) {
@@ -571,6 +875,7 @@ void Lighting() {
     specular_sum = clamp(specular_sum, vec4(0.0), vec4(1.0));
     primary_fragment_color = diffuse_sum;
     secondary_fragment_color = specular_sum;
+#endif
 }
 #endif
 
@@ -640,6 +945,10 @@ void main() {
 #if SHADOW_TARGET
     float depth = si_frame.y == 0 ? gl_FragCoord.z
                   : (si_frame.y == 1 ? w_depth : fma(-gl_FragCoord.z, depth_scale, depth_offset));
+#elif WRITES_DEPTH == 2
+    float depth = si_frame.y == 0 ? gl_FragCoord.z
+                  : (si_frame.y == 1 ? w_depth : fma(-gl_FragCoord.z, depth_scale, depth_offset));
+    gl_FragDepth = depth;
 #elif WRITES_DEPTH
     float depth = si_frame.y == 1 ? w_depth : fma(-gl_FragCoord.z, depth_scale, depth_offset);
     gl_FragDepth = depth;
@@ -683,6 +992,11 @@ void main() {
     value = vec4(0.0);
     Put(VALUE_PRIMARY_FRAGMENT_COLOR, value);
     Put(VALUE_SECONDARY_FRAGMENT_COLOR, value);
+#endif
+#if PROCTEX
+    BRANCH if ((si_proctex_0.x & 1) != 0) {
+        value = ProcTex();
+    }
 #endif
     Put(VALUE_TEXTURE_3, value);
     value = byteround(primary_color);
@@ -755,6 +1069,10 @@ void main() {
     }
 
     BRANCH if (si_frame.w != 0) {
+        if (si_frame.w == 3) {
+            color = vec4(0.0);
+            return;
+        }
         float fog_index = (si_frame.w == 2 ? 1.0 - depth : depth) * 128.0;
         float fog_i = clamp(floor(fog_index), 0.0, 127.0);
         float fog_f = fog_index - fog_i;
@@ -775,6 +1093,27 @@ void main() {
         new1 = UpdateShadow(old, d, s);
     } while ((old = imageAtomicCompSwap(shadow_buffer, image_coord, old, new1)) != old2);
 #else
-    color = byteround(combiner_output);
+    combiner_output = byteround(combiner_output);
+#if BLEND_EMUL
+    BRANCH if ((si_blend.x | si_blend.z) != 0) {
+        MED vec4 src_c = combiner_output;
+        MED vec4 dst_c = texelFetch(tex_color, ivec2(gl_FragCoord.xy), 0);
+        if (si_blend.x != 0) {
+            MED vec3 a = src_c.rgb * BlendFactorColor(si_blend.y & 255, src_c, dst_c).rgb;
+            MED vec3 b = dst_c.rgb * BlendFactorColor(si_blend.y >> 8, src_c, dst_c).rgb;
+            combiner_output.rgb = si_blend.x == 1 ? min(a, b) : max(a, b);
+        }
+        if (si_blend.z != 0) {
+            MED float a = src_c.a * BlendFactorColor(si_blend.w & 255, src_c, dst_c).a;
+            MED float b = dst_c.a * BlendFactorColor(si_blend.w >> 8, src_c, dst_c).a;
+            combiner_output.a = si_blend.z == 1 ? min(a, b) : max(a, b);
+        }
+    }
+#endif
+    color = combiner_output;
+    BRANCH if (si_stage_count.z != 0) {
+        color = si_stage_count.z == 1 ? vec4(0.0)
+                : (si_stage_count.z == 2 ? vec4(1.0) : vec4(1.0) - color);
+    }
 #endif
 }

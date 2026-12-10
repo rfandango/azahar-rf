@@ -6,6 +6,7 @@ add_executable(tests
     core/core_timing.cpp
     core/file_sys/path_parser.cpp
     core/hle/kernel/hle_ipc.cpp
+    core/memory/gpu_guard.cpp
     core/memory/memory.cpp
     core/memory/vm_manager.cpp
     precompiled_headers.h
@@ -14,9 +15,13 @@ add_executable(tests
     audio_core/lle/lle.cpp
     audio_core/audio_fixures.h
     audio_core/decoder_tests.cpp
+    video_core/frame_liveness.cpp
+    video_core/pica_policies.cpp
     video_core/pica_types.cpp
+    video_core/renderer_policies.cpp
     video_core/shader.cpp
     video_core/surface_scale.cpp
+    video_core/work_rules.cpp
     audio_core/merryhime_3ds_audio/merry_audio/merry_audio.cpp
     audio_core/merryhime_3ds_audio/merry_audio/merry_audio.h
     audio_core/merryhime_3ds_audio/merry_audio/service_fixture.cpp

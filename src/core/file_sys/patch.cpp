@@ -265,8 +265,9 @@ Loader::ResultStatus ApplyBpsPatch(const std::vector<u8>& patch, std::vector<u8>
 
     const Bps::Number source_size = patch_stream.ReadNumber();
     const Bps::Number target_size = patch_stream.ReadNumber();
+    (void)source_size;
 
-    if (target_size > source_size) {
+    if (target_size > buffer.size()) {
         LOG_INFO(Service_FS, "Resizing target to {}", target_size);
         buffer.resize(target_size);
     }

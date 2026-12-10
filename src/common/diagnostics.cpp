@@ -411,9 +411,7 @@ void EnterPhase(Phase phase, std::chrono::steady_clock::time_point now) {
         bits = Common::TraceMarkers::CopiedVertexData;
     }
     comparison.bits.store(bits, std::memory_order_relaxed);
-    comparison.bits4.store(
-        phase == Phase::ScreensBlended ? Common::TraceMarkers::LegacyScreenBlending : 0,
-        std::memory_order_relaxed);
+    comparison.bits4.store(0, std::memory_order_relaxed);
     comparison.half_output.store(phase == Phase::HalfOutput, std::memory_order_relaxed);
     comparison.no_upscaling.store(phase == Phase::NoUpscaling, std::memory_order_relaxed);
     if (control_page) {

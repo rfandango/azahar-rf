@@ -496,8 +496,10 @@ void ArchiveManager::RegisterArticSystemSaveData(
         ->RegisterArtic(client);
 }
 
-ArchiveManager::ArchiveManager(Core::System& system) : system(system) {
-    RegisterArchiveTypes();
+ArchiveManager::ArchiveManager(Core::System& system, bool register_types) : system(system) {
+    if (register_types) {
+        RegisterArchiveTypes();
+    }
 }
 
 } // namespace Service::FS

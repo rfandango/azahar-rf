@@ -231,8 +231,7 @@ Result VMManager::ReprotectRange(VAddr target, u32 size, VMAPermission new_perms
     // Memory the process may write from here on: recompiled code that holds words of it as
     // constants (Dynarmic::A32::UserConfig::fold_read_only_loads) is no longer right once it
     // does
-    if ((static_cast<u8>(new_perms) & static_cast<u8>(VMAPermission::Write)) != 0 &&
-        (Common::TraceMarkers::Experiments3() & Common::TraceMarkers::LegacyLiteralLoads) == 0) {
+    if ((static_cast<u8>(new_perms) & static_cast<u8>(VMAPermission::Write)) != 0) {
         Core::System::GetInstance().InvalidateCacheRange(target, size);
     }
 

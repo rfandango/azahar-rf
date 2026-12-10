@@ -628,6 +628,9 @@ struct Values {
     /// The app's built-in frame-rate mod chosen for a game (its folder name, empty: none), set per
     /// game on the Mods screen; see FileSys::BundledMods
     Setting<std::string> fps_mod{"", Keys::fps_mod};
+    /// External mod folders enabled for a game (under load/mods/<TID>/external/, joined by '+'),
+    /// set per game on the Mods screen
+    Setting<std::string> external_mods{"", Keys::external_mods};
     SwitchableSetting<u16, true> delay_game_render_thread_us{0, 0, 65000,
                                                              Keys::delay_game_render_thread_us};
     SwitchableSetting<bool> simulate_3ds_gpu_timings{false, Keys::simulate_3ds_gpu_timings};

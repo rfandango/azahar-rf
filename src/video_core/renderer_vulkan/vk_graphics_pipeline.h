@@ -8,6 +8,7 @@
 #include <chrono>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <unordered_map>
 #include "common/hash.h"
 #include "common/thread_worker.h"
@@ -16,6 +17,7 @@
 #include "video_core/pica/regs_rasterizer.h"
 #include "video_core/rasterizer_cache/pixel_format.h"
 #include "video_core/renderer_vulkan/vk_common.h"
+#include "video_core/renderer_vulkan/vk_stand_in_config.h"
 
 #define LAYOUT_HASH static_cast<u64>(sizeof(T)), static_cast<u64>(alignof(T))
 #define FIELD_HASH(x) static_cast<u64>(offsetof(T, x)), static_cast<u64>(sizeof(x))
@@ -342,38 +344,6 @@ int BuilderId();
 /// nothing on a held-back worker that is not itself on a waiting draw's errand.
 void LetBuilderGo(int builder);
 
-/// What pipelines know the stand-in fragment shaders by (Vulkan::StandIn), where they have the
-/// hash of a configuration for any other: this number plus the variant, plus sixteen times how
-/// coarsely the pipeline shades (StandInShaderId)
-constexpr u64 STAND_IN_SHADER_ID = 0x5354414E44494E00ULL;
-constexpr bool IsStandInShader(u64 fragment_shader_id) {
-    return fragment_shader_id >= STAND_IN_SHADER_ID && fragment_shader_id < STAND_IN_SHADER_ID + 64;
-}
-/// The first so many variants shade a pixel like any shader (the six with lighting, then the same
-/// six without); those after them write a shadow map texel by texel, and are never shaded more
-/// coarsely
-constexpr u32 STAND_IN_LIT_VARIANTS = 6;
-constexpr u32 STAND_IN_PLAIN_VARIANTS = 2 * STAND_IN_LIT_VARIANTS;
-/// The id of a variant in a pipeline that shades one fragment for a square of pixels with a side
-/// of two to the power `rate_log2` (0: a pixel each). The stand-in takes several times as long as
-/// the shader it stands in for, for the frames it is drawn with; shaded coarsely it takes a
-/// fraction of that, and the squares are chosen no larger than a pixel of the console. The rate
-/// is in the id because it is part of the pipeline: a game draws to targets of more than one
-/// scale in a frame, and each pipeline has to have the rate of its own.
-constexpr u64 StandInShaderId(u32 variant, u32 rate_log2) {
-    return STAND_IN_SHADER_ID + variant + 16 * (variant < STAND_IN_PLAIN_VARIANTS ? rate_log2 : 0);
-}
-constexpr u32 StandInShadingRateOf(u64 fragment_shader_id) {
-    return IsStandInShader(fragment_shader_id)
-               ? static_cast<u32>((fragment_shader_id - STAND_IN_SHADER_ID) / 16)
-               : 0u;
-}
-/// The coarsest rate a target with so many samples can have, of the rate wanted: the GPUs that
-/// shade coarsely at all do four by four for one sample only, two by two for up to four
-constexpr u32 StandInShadingRateFor(u32 log2_of_side, u32 samples) {
-    const u32 most = samples > 4 ? 0u : samples > 1 ? 1u : 2u;
-    return log2_of_side < most ? log2_of_side : most;
-}
 /// The driver's pipeline cache the fragment stage of a stand-in shader is built in, where every
 /// other part is built in the cache of the title: the stand-in is the same in every title, and
 /// what the driver made of it is kept apart from any of them (Vulkan::StandIn). None: in the
@@ -383,6 +353,7 @@ void SetStandInDriverCache(vk::PipelineCache cache);
 struct Shader : public Common::AsyncHandle {
     explicit Shader(const Instance& instance);
     explicit Shader(const Instance& instance, vk::ShaderStageFlagBits stage, std::string code);
+    explicit Shader(const Instance& instance, std::span<const u32> spirv);
     ~Shader();
 
     [[nodiscard]] vk::ShaderModule Handle() const noexcept {

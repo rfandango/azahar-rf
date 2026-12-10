@@ -62,11 +62,16 @@ namespace VideoCore {
  * Runs that begin with a fill and not with a clear that is drawn, and that draw to several
  * targets, are those of RepeatedRunRule.
  *
- * Votes Redundant. Off with KeepRepeatedPass; ExplainScenePasses has it say more on why a
- * second run was no repetition.
+ * Votes Redundant. Follows nothing while work for a second eye may not be left out
+ * (FrameFacts::second_eye_rules). Off with KeepRepeatedPass; ExplainScenePasses has it say more
+ * on why a second run was no repetition.
  */
 class RepeatedEyeRule final : public WorkRule {
 public:
+    /// `verify`: who checks now and then that a second run this rule would leave out makes
+    /// the image the first made (none: never checked)
+    explicit RepeatedEyeRule(RuleVerify* verify_ = nullptr) : verify{verify_} {}
+
     const char* Name() const override {
         return "right eye repeats left";
     }
@@ -88,9 +93,13 @@ private:
         /// A second run to the target, begun with the same clear, is under way
         Second,
     };
+    /// Cap on draws recorded per eye pass so pathological scenes cannot boundlessly grow memory.
     static constexpr u32 MAX_DRAWS = 1024;
+    /// Consecutive identical eye-pass frames required before skipping the second eye pass.
     static constexpr u32 FRAMES_ALIKE = 4;
+    /// Frames between re-hashing vertex/index buffers of a trusted eye pass (ALBW / MK7).
     static constexpr u32 MESH_ASKED_EVERY = 16;
+    /// Consecutive matching eye frames required before deferring per-frame mesh hashing.
     static constexpr u32 MESH_TRUSTED_FOR = 8;
     /// Two draws whose uniforms differ by no more than this share of their matrix make the
     /// same image: a millionth of a matrix that puts a vertex on a screen of a few thousand
@@ -98,11 +107,16 @@ private:
     /// eye with terms of 0.0001 of its matrix at the other sign, a shift of 1.4e-7; the other
     /// 230 draws are the left eye's bit for bit.)
     static constexpr float MAX_SAME_SHIFT = 1e-6f;
+    /// Cap on distinct sampled texture ranges tracked per pass to bound per-draw overlap scans.
     static constexpr std::size_t MAX_SAMPLED = 256;
     /// Frames for which runs with no clear are followed after a frame showed the game to draw
     /// a target twice, once for each eye
     static constexpr u32 TWICE_FOLLOWED_FOR = 128;
+    /// Sentinel draw index meaning no copy-out transfer was recorded for the pass.
     static constexpr u32 NO_COPY = ~0u;
+    /// Frames for which nothing is left out after a check found a second run, drawn after
+    /// all, to make another image than the first
+    static constexpr u32 HELD_AFTER_CHECK = 1800;
 
     bool LeavesOut(DrawFacts& facts);
     /// For the log: which registers the draw has differently from the one at its place in the
@@ -111,6 +125,13 @@ private:
     /// The pattern is contradicted: what was learned about it is forgotten
     void EndPass(const char* why);
 
+    /// FrameFacts::second_eye_rules as the last frame's end had it
+    bool allowed{true};
+    /// The check (see the constructor); whether this frame's second run is drawn for it, its
+    /// first run's image kept; the frame until which nothing is left out after one failed
+    RuleVerify* verify{};
+    bool verifying{};
+    u32 held_until{};
     Phase phase{};
     /// The colour buffer of the run and where it ends; the viewport its clear set
     PAddr target{};

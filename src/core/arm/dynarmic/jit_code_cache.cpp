@@ -80,8 +80,7 @@ u64 BuildKey(bool host_mmu) {
 /// in a file of its own. (A file without such a name is from before that, and stays as it is.)
 std::string CachePath(u64 program_id) {
 #if CITRA_ARCH(arm64) && defined(__linux__)
-    const bool direct =
-        (Common::TraceMarkers::Experiments4() & Common::TraceMarkers::LegacyTranslation) == 0;
+    constexpr bool direct = true;
 #else
     constexpr bool direct = false;
 #endif

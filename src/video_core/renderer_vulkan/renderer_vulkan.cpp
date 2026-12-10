@@ -426,8 +426,7 @@ void RendererVulkan::PrepareRendertarget() {
 std::optional<std::vector<vk::ClearRect>> RendererVulkan::UncoveredParts(
     const Frame& frame, const Layout::FramebufferLayout& layout) const {
     if (layout.render_3d_mode != Settings::StereoRenderOption::Off || layout.width == 0 ||
-        layout.height == 0 ||
-        (Common::TraceMarkers::Experiments4() & Common::TraceMarkers::LegacyScreenBlending)) {
+        layout.height == 0) {
         return std::nullopt;
     }
     struct Part {
@@ -617,12 +616,9 @@ void RendererVulkan::RenderToWindow(PresentWindow& window, const Layout::Framebu
         Settings::values.screen_upscaling.GetValue() == Settings::ScreenUpscaling::Filter &&
         !Settings::values.use_integer_scaling.GetValue() &&
         layout.render_3d_mode == Settings::StereoRenderOption::Off &&
-        PipelineFor(layout.render_3d_mode) == 0 && !preset_runner->Active() &&
-        (Common::TraceMarkers::Experiments4() & Common::TraceMarkers::LegacyFullSizeOutput) == 0;
+        PipelineFor(layout.render_3d_mode) == 0 && !preset_runner->Active();
     float native_scale = native ? NativeScale(layout) : 0.f;
-    if (native_scale > 0.f && !Settings::values.filter_mode.GetValue() &&
-        (Common::TraceMarkers::Experiments4() & Common::TraceMarkers::LegacyUnfilteredOutput) ==
-            0) {
+    if (native_scale > 0.f && !Settings::values.filter_mode.GetValue()) {
         // Without filtering the pixels are to stay sharp, and the display's hardware can only
         // filter: the screens are enlarged here, unfiltered, by the largest whole multiple that
         // fits, and the display stretches only what is left (less than twice; nothing where the
@@ -1489,9 +1485,7 @@ void RendererVulkan::DrawSingleScreenStereo(u32 screen_id_l, u32 screen_id_r, fl
 }
 
 void RendererVulkan::ApplySecondLayerOpacity(float alpha) {
-    layer_blends =
-        alpha < 1.0f ||
-        (Common::TraceMarkers::Experiments4() & Common::TraceMarkers::LegacyScreenBlending) != 0;
+    layer_blends = alpha < 1.0f;
     scheduler.Record([alpha](vk::CommandBuffer cmdbuf) {
         const std::array<float, 4> blend_constants = {0.0f, 0.0f, 0.0f, alpha};
         cmdbuf.setBlendConstants(blend_constants.data());
@@ -1944,10 +1938,7 @@ void RendererVulkan::Compose() {
 #ifdef ANDROID
     // The secondary window always exists on Android. Without a second screen it sits on a
     // hidden display, where drawing and presenting every frame would be wasted work.
-    const bool use_secondary_window =
-        secondary_window &&
-        (secondary_window->IsVisible() ||
-         (Common::TraceMarkers::Experiments() & Common::TraceMarkers::LegacyHiddenDisplay));
+    const bool use_secondary_window = secondary_window && secondary_window->IsVisible();
     secondaryWindowEnabled = use_secondary_window;
 #endif
 
@@ -2274,7 +2265,7 @@ bool RendererVulkan::AlwaysLimitsFramesAheadOfGpu() const {
     // it back (and held the GPU up with it). It may be one game frame ahead of what the GPU
     // has finished: the GPU then always has the next frame to go on with, and what is on
     // screen is no older than it has to be.
-    return (Common::TraceMarkers::Experiments() & Common::TraceMarkers::LegacyFrameHandoff) == 0;
+    return true;
 #endif
 }
 

@@ -45,6 +45,7 @@
 #include "video_core/shader/generator/glsl_fs_shader_gen.h"
 #include "video_core/shader/generator/glsl_shader_gen.h"
 #include "video_core/shader/generator/spv_fs_shader_gen.h"
+#include "video_core/shader/generator/spv_vs_shader_gen.h"
 
 using namespace Pica::Shader::Generator;
 using Pica::Shader::FSConfig;
@@ -258,11 +259,11 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
           DescriptorHeap{instance, scheduler.GetMasterSemaphore(), TEXTURE_BINDINGS<1>},
           DescriptorHeap{instance, scheduler.GetMasterSemaphore(), UTILITY_BINDINGS, 32}},
       trivial_vertex_shader{
-          instance, vk::ShaderStageFlagBits::eVertex,
-          GLSL::GenerateTrivialVertexShader(instance.IsShaderClipDistanceSupported(), true)},
-      wide_trivial_vertex_shader{instance, vk::ShaderStageFlagBits::eVertex,
-                                 GLSL::GenerateTrivialVertexShader(
-                                     instance.IsShaderClipDistanceSupported(), true, true)} {
+          instance,
+          SPIRV::GenerateTrivialVertexShader(instance.IsShaderClipDistanceSupported(), false)},
+      wide_trivial_vertex_shader{
+          instance,
+          SPIRV::GenerateTrivialVertexShader(instance.IsShaderClipDistanceSupported(), true)} {
     scheduler.RegisterOnDispatch([this] { update_queue.Flush(); });
     // Nothing waits for what the optimizer builds, so it gives way to everything else. It is
     // one thread, which this therefore runs on.
@@ -847,8 +848,7 @@ GraphicsPipeline* PipelineCache::FindPipeline(PipelineInfo& info, bool wait_buil
     const bool same_as_before =
         current_pipeline != nullptr && current_pipeline_cache == curr_disk_cache.get() &&
         current_pipeline->IsDone() &&
-        std::memcmp(&info.state, &current_info.state, sizeof(info.state)) == 0 &&
-        (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyPipelineLookup) == 0;
+        std::memcmp(&info.state, &current_info.state, sizeof(info.state)) == 0;
     GraphicsPipeline* const pipeline =
         same_as_before ? current_pipeline : curr_disk_cache->GetPipeline(info);
     SaveDriverPipelineDiskCacheWhenDue();

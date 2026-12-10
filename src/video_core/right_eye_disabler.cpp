@@ -59,10 +59,8 @@ void RightEyeDisabler::ReportEndFrame() {
     if (!enabled)
         return;
 
-    // FrameLiveness does this job unless it is switched off for a comparison
-    enable_for_frame =
-        Settings::values.disable_right_eye_render.GetValue() &&
-        (Common::TraceMarkers::Experiments() & Common::TraceMarkers::LegacyRightEyeSkip) != 0;
+    // FrameLiveness handles right-eye elision; RightEyeDisabler is retired.
+    enable_for_frame = false;
 
     if (display_tranfer_happened) {
         top_screen_drawn = false;

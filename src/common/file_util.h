@@ -154,6 +154,12 @@ bool DeleteDir(const std::string& filename);
 // Renames file srcFullPath to destFullPath, returns true on success
 bool Rename(const std::string& srcFullPath, const std::string& destFullPath);
 
+// Returns true when Rename() atomically replaces an existing destination file on this backend
+[[nodiscard]] bool CanAtomicRename();
+
+// Flushes directory metadata (e.g. after atomic Rename) to stable storage on POSIX/Android RawFS
+bool SyncDirectory(const std::string& path);
+
 // Copies file srcFilename to destFilename, returns true on success
 bool Copy(const std::string& srcFilename, const std::string& destFilename);
 
@@ -405,6 +411,10 @@ public:
         return Forward(&IOFileBase::Flush);
     }
 
+    virtual bool Sync() {
+        return Forward(&IOFileBase::Sync);
+    }
+
     virtual void Clear() {
         Forward(&IOFileBase::Clear);
     }
@@ -630,6 +640,7 @@ public:
     u64 GetSize() const override;
     bool Resize(u64 size) override;
     bool Flush() override;
+    bool Sync() override;
 
     // clear error state
     void Clear() override;
@@ -675,12 +686,17 @@ private:
         ar & flags;
         u64 pos;
         if (Archive::is_saving::value) {
+            if (IsOpen()) {
+                Flush();
+            }
             pos = Tell();
         }
         ar & pos;
         if (Archive::is_loading::value) {
-            Open();
-            Seek(pos, SEEK_SET);
+            if (Open()) {
+                const u64 sz = GetSize();
+                Seek(std::min(pos, sz), SEEK_SET);
+            }
         }
     }
     friend class boost::serialization::access;

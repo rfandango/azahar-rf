@@ -554,9 +554,7 @@ void ThreadManager::Reschedule() {
     // whole context, queued the thread, took it out of the queue again and loaded the context
     // back. What a switch does besides is still done: the exclusive monitor is cleared, the
     // time the thread last ran is noted, and a wake-up still outstanding for it is cancelled.
-    if (next == cur &&
-        (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyEmulationOverheads) ==
-            0) {
+    if (next == cur) {
         cpu->ClearExclusiveState();
         cur->last_running_ticks = cpu->GetTimer().GetTicks();
         kernel.timing.UnscheduleEvent(ThreadWakeupEventType, cur->thread_id);

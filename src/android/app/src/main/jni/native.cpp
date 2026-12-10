@@ -17,6 +17,7 @@
 #include <core/hle/service/cfg/cfg.h>
 #include "audio_core/dsp_interface.h"
 #include "common/arch.h"
+#include "common/checked.h"
 
 #if CITRA_ARCH(arm64)
 #include "common/aarch64/cpu_detect.h"
@@ -108,6 +109,7 @@ jlong ptm_current_title_id = std::numeric_limits<jlong>::max(); // Arbitrary def
 
 std::atomic<bool> stop_run{true};
 std::atomic<bool> pause_emulation{false};
+std::atomic<int> startup_load_state_slot{-1};
 
 std::mutex paused_mutex;
 std::mutex running_mutex;
@@ -243,6 +245,7 @@ static void WaitForEmulationSurfaces(std::unique_lock<std::recursive_mutex>& sur
 }
 
 static Core::System::ResultStatus RunCitra(const std::string& filepath) {
+    Common::Checked::SetRole(Common::Checked::Role::Emulation);
     // Citra core only supports a single running instance
     std::scoped_lock lock(running_mutex);
 
@@ -392,6 +395,7 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
     surface_lock.unlock();
 
     if (load_result != Core::System::ResultStatus::Success) {
+        startup_load_state_slot.store(-1, std::memory_order_release);
         return load_result;
     }
 
@@ -410,13 +414,22 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
 
     LoadDiskCacheProgress(VideoCore::LoadCallbackStage::Complete, 0, 0, "");
 
-    SCOPE_EXIT({ TryShutdown(); });
+    SCOPE_EXIT({
+        startup_load_state_slot.store(-1, std::memory_order_release);
+        TryShutdown();
+    });
 
     if (opengl_windows) {
         present_thread = std::jthread(PresentLoop);
     }
 
     system.RegisterCoreLoopThreadId();
+
+    const int startup_slot = startup_load_state_slot.exchange(-1, std::memory_order_acq_rel);
+    if (startup_slot >= 0) {
+        LOG_INFO(Frontend, "Loading startup save state slot {}", startup_slot);
+        system.SendSignal(Core::System::Signal::Load, static_cast<u32>(startup_slot));
+    }
 
     // Start running emulation
     while (!stop_run) {
@@ -1306,8 +1319,8 @@ JNIEXPORT jobject JNICALL Java_org_citra_citra_1emu_utils_CiaInstallWorker_insta
     return IDCache::GetJavaCiaInstallStatus(res);
 }
 
-jobjectArray Java_org_citra_citra_1emu_NativeLibrary_getSavestateInfo(
-    JNIEnv* env, [[maybe_unused]] jobject obj) {
+static jobjectArray BuildSavestateInfoArray(JNIEnv* env,
+                                            const std::vector<Core::SaveStateInfo>& savestates) {
     const jclass date_class = env->FindClass("java/util/Date");
     const auto date_constructor = env->GetMethodID(date_class, "<init>", "(J)V");
 
@@ -1315,17 +1328,6 @@ jobjectArray Java_org_citra_citra_1emu_NativeLibrary_getSavestateInfo(
     const auto slot_field = env->GetFieldID(savestate_info_class, "slot", "I");
     const auto date_field = env->GetFieldID(savestate_info_class, "time", "Ljava/util/Date;");
 
-    const Core::System& system{Core::System::GetInstance()};
-    if (!system.IsPoweredOn()) {
-        return nullptr;
-    }
-
-    u64 title_id;
-    if (system.GetAppLoader().ReadProgramId(title_id) != Loader::ResultStatus::Success) {
-        return nullptr;
-    }
-
-    const auto savestates = Core::ListSaveStates(title_id, system.Movie().GetCurrentMovieID());
     const jobjectArray array =
         env->NewObjectArray(static_cast<jsize>(savestates.size()), savestate_info_class, nullptr);
     for (std::size_t i = 0; i < savestates.size(); ++i) {
@@ -1338,6 +1340,36 @@ jobjectArray Java_org_citra_citra_1emu_NativeLibrary_getSavestateInfo(
         env->SetObjectArrayElement(array, i, object);
     }
     return array;
+}
+
+jobjectArray Java_org_citra_citra_1emu_NativeLibrary_getSavestateInfo(
+    JNIEnv* env, [[maybe_unused]] jobject obj) {
+    const Core::System& system{Core::System::GetInstance()};
+    if (!system.IsPoweredOn()) {
+        return nullptr;
+    }
+
+    u64 title_id;
+    if (system.GetAppLoader().ReadProgramId(title_id) != Loader::ResultStatus::Success) {
+        return nullptr;
+    }
+
+    const auto savestates = Core::ListSaveStates(title_id, system.Movie().GetCurrentMovieID());
+    return BuildSavestateInfoArray(env, savestates);
+}
+
+jobjectArray Java_org_citra_citra_1emu_NativeLibrary_getSavestateInfoForTitle(
+    JNIEnv* env, [[maybe_unused]] jobject obj, jlong title_id) {
+    if (title_id == 0) {
+        return nullptr;
+    }
+    const auto savestates = Core::ListSaveStates(static_cast<u64>(title_id), 0);
+    return BuildSavestateInfoArray(env, savestates);
+}
+
+void Java_org_citra_citra_1emu_NativeLibrary_setStartupLoadStateSlot(
+    [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj, jint slot) {
+    startup_load_state_slot.store(slot, std::memory_order_release);
 }
 
 void Java_org_citra_citra_1emu_NativeLibrary_saveState([[maybe_unused]] JNIEnv* env,
@@ -1426,22 +1458,6 @@ jboolean Java_org_citra_citra_1emu_NativeLibrary_nativeFileExists(JNIEnv* env, j
                                                                   jstring j_path) {
     const auto path = GetJString(env, j_path);
     return FileUtil::Exists(path);
-}
-
-void Java_org_citra_citra_1emu_NativeLibrary_deleteOpenGLShaderCache(JNIEnv* env, jobject obj,
-                                                                     jlong title_id) {
-    for (const std::string_view cache_type : {"separable", "conventional"}) {
-        const std::string path =
-            fmt::format("{}opengl/precompiled/{}/{:016X}.bin",
-                        FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir), cache_type, title_id);
-        LOG_INFO(Frontend, "Deleting shader file: {}", path);
-        FileUtil::Delete(path);
-    }
-    const std::string path =
-        fmt::format("{}opengl/transferable/{:016X}.bin",
-                    FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir), title_id);
-    LOG_INFO(Frontend, "Deleting shader file: {}", path);
-    FileUtil::Delete(path);
 }
 
 void Java_org_citra_citra_1emu_NativeLibrary_deleteVulkanShaderCache(JNIEnv* env, jobject obj,

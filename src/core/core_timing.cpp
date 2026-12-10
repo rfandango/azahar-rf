@@ -24,9 +24,20 @@ bool Timing::Event::operator<(const Timing::Event& right) const {
 }
 
 Timing::Timing(std::size_t num_cores, u32 cpu_clock_percentage, s64 override_base_ticks) {
+    Reset(num_cores, cpu_clock_percentage, override_base_ticks);
+}
+
+void Timing::Reset(std::size_t num_cores, u32 cpu_clock_percentage, s64 override_base_ticks) {
     // Generate non-zero base tick count to simulate time the system ran before launching the game.
     // This accounts for games that rely on the system tick to seed randomness.
     const auto base_ticks = override_base_ticks >= 0 ? override_base_ticks : GenerateBaseTicks();
+
+    event_types.clear();
+    event_queue_locked = false;
+    processor_clock_multiplier = 1;
+    processor_clock_granted = 1.0;
+    processor_clock_logged = 1.0;
+    clock_governor.Reset();
 
     timers.resize(num_cores);
     for (std::size_t i = 0; i < num_cores; ++i) {
@@ -56,117 +67,28 @@ void Timing::SetProcessorClockMultiplier(u32 multiplier) {
     processor_clock_multiplier = std::max<u32>(multiplier, 1);
     processor_clock_granted = processor_clock_multiplier;
     processor_clock_logged = processor_clock_granted;
-    clock_governor = {};
+    clock_governor.Reset();
     UpdateClockSpeed(clock_percentage);
 }
 
 void Timing::GovernProcessorClock(std::chrono::microseconds emulated,
                                   std::chrono::microseconds host_work,
-                                  std::chrono::microseconds host_cpu, double speed_limit,
-                                  bool reproducible) {
+                                  std::chrono::microseconds host_cpu, double speed_limit) {
     const double asked = processor_clock_multiplier;
     double granted = processor_clock_granted;
-    if (reproducible || (Common::TraceMarkers::Experiments2() &
-                         Common::TraceMarkers::FixedProcessorClock)) [[unlikely]] {
+    if (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::FixedProcessorClock)
+        [[unlikely]] {
         granted = asked;
-        clock_governor = {};
+        clock_governor.Reset();
     } else {
-        // A pause or a state being loaded says nothing about what the host can do
-        constexpr std::chrono::milliseconds NOT_A_MEASURE{250};
-        if (emulated <= std::chrono::microseconds::zero() || host_work > NOT_A_MEASURE ||
-            speed_limit <= 0.0) {
-            clock_governor = {};
-            return;
-        }
-        // Decided anew every sixth of an emulated second
-        constexpr u32 STRETCH_VBLANKS = 10;
-        clock_governor.emulated_us += emulated.count();
-        clock_governor.work_us += host_work.count();
-        clock_governor.cpu_us += host_cpu.count();
-        if (++clock_governor.vblanks < STRETCH_VBLANKS) {
-            return;
-        }
-
-        // The share of the stretch in which the busiest emulated core ran the title's code
-        double busiest = 0.0;
-        const std::size_t cores = std::min(timers.size(), clock_governor.ticks.size());
-        for (std::size_t core = 0; core < cores; core++) {
-            const u64 ticks = timers[core]->GetTicks();
-            const u64 idle_ticks = timers[core]->GetIdleTicks();
-            const u64 passed = ticks - clock_governor.ticks[core];
-            const u64 idled = idle_ticks - clock_governor.idle_ticks[core];
-            if (clock_governor.has_baseline && passed > 0) {
-                busiest = std::max(busiest, 1.0 - static_cast<double>(idled) / passed);
-            }
-            clock_governor.ticks[core] = ticks;
-            clock_governor.idle_ticks[core] = idle_ticks;
-        }
-        // The host's work for the stretch against the real time the stretch may take
-        const double load = static_cast<double>(clock_governor.work_us) * speed_limit /
-                            static_cast<double>(clock_governor.emulated_us);
-        // The same of the time the thread itself ran, its waits left out. Not known where the
-        // system does not tell (zero), which then counts as no work at all.
-        const double own_load = static_cast<double>(clock_governor.cpu_us) * speed_limit /
-                                static_cast<double>(clock_governor.emulated_us);
-        const bool measured = clock_governor.has_baseline;
-        clock_governor.vblanks = 0;
-        clock_governor.emulated_us = 0;
-        clock_governor.work_us = 0;
-        clock_governor.cpu_us = 0;
-        clock_governor.has_baseline = true;
-        if (!measured) {
-            return;
-        }
-
-        // Less is given only to a title that uses all it gets, where the host's work goes with
-        // what is given, and then as much less as the work is too much, with a margin. More
-        // is given again while the host has room, a step at a time and no further than the
-        // same margin. Not all of the host's work goes with what is given, so either way it
-        // ends up between the two marks, where nothing is changed.
-        constexpr double TOO_MUCH = 0.93;
-        constexpr double AIM = 0.85;
-        constexpr double ROOM = 0.80;
-        constexpr double ALL_OF_IT = 0.9;
-        constexpr double STEP_UP = 1.1;
-        // The least a title is given, of the Old 3DS's clock
-        constexpr double LEAST = 0.4;
-        const double least =
-            (Common::TraceMarkers::Experiments3() & Common::TraceMarkers::ConsoleClockFloor)
-                ? 1.0
-                : LEAST;
-        if (granted < least) {
-            // The switch came on with the title below the console's clock
-            granted = least;
-        } else if (granted > 1.0) {
-            if (load > TOO_MUCH && busiest > ALL_OF_IT) {
-                granted = std::clamp(granted * AIM / load, 1.0, asked);
-            } else if (load < ROOM && granted < asked) {
-                granted = std::min(asked, granted * std::min(STEP_UP, AIM / std::max(load, 0.01)));
-            }
-        } else if (own_load > TOO_MUCH && busiest > ALL_OF_IT) {
-            // At the console's own clock the thread's work alone is more than real time
-            // allows: below it then, by what the thread ran and not by what it waited, which
-            // less of a clock would not shorten. Only when it has been so for a while, and a
-            // step at a time: a burst of the host's own work (code being recompiled as a game
-            // starts) looks the same for a moment and is not shortened by it either.
-            constexpr u32 FOR_A_WHILE = 3;
-            constexpr double STEP_DOWN = 0.75;
-            if (++clock_governor.overloaded >= FOR_A_WHILE) {
-                granted = std::clamp(std::max(granted * AIM / own_load, granted * STEP_DOWN), least,
-                                     granted);
-            }
-        } else if (granted < 1.0) {
-            clock_governor.overloaded = 0;
-            if (own_load < ROOM) {
-                granted =
-                    std::min(1.0, granted * std::min(STEP_UP, AIM / std::max(own_load, 0.01)));
-            }
-        } else {
-            clock_governor.overloaded = 0;
-            if (load < ROOM && granted < asked) {
-                granted = std::min(asked, granted * std::min(STEP_UP, AIM / std::max(load, 0.01)));
-            }
-        }
+        const bool console_floor =
+            (Common::TraceMarkers::Experiments3() & Common::TraceMarkers::ConsoleClockFloor) != 0;
+        granted = clock_governor.StepVBlank(
+            granted, asked, emulated.count(), host_work.count(), host_cpu.count(), speed_limit,
+            console_floor, timers.size(), [this](std::size_t core, u64& ticks, u64& idle_ticks) {
+                ticks = timers[core]->GetTicks();
+                idle_ticks = timers[core]->GetIdleTicks();
+            });
     }
     if (granted == processor_clock_granted) {
         return;

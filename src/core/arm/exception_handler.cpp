@@ -110,6 +110,11 @@ void LogException(System& system, ExceptionType type) {
         return;
     }
 
+    if (system.GetStatus() == System::ResultStatus::ErrorCoreExceptionRaised) {
+        system.PrepareReschedule();
+        return;
+    }
+
     auto& core = system.GetRunningCore();
     auto& memory = system.Memory();
 
@@ -140,6 +145,7 @@ void LogException(System& system, ExceptionType type) {
     LOG_CRITICAL(Core, "\n{}", report);
 
     system.SetStatus(System::ResultStatus::ErrorCoreExceptionRaised, report.c_str());
+    system.PrepareReschedule();
 }
 
 } // namespace Core

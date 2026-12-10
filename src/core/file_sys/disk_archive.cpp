@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include "common/archives.h"
 #include "common/common_types.h"
@@ -23,8 +24,14 @@ ResultVal<std::size_t> DiskFile::Read(const u64 offset, const std::size_t length
     if (!mode.read_flag)
         return ResultInvalidOpenFlags;
 
-    file->Seek(offset, SEEK_SET);
-    return file->ReadBytes(buffer, length);
+    if (!file->Seek(static_cast<s64>(offset), SEEK_SET)) {
+        return ResultFileNotFound;
+    }
+    const std::size_t read = file->ReadBytes(buffer, length);
+    if (read == std::numeric_limits<std::size_t>::max() || !file->IsGood()) {
+        return ResultFileNotFound;
+    }
+    return read;
 }
 
 ResultVal<std::size_t> DiskFile::Write(const u64 offset, const std::size_t length, const bool flush,
@@ -32,10 +39,20 @@ ResultVal<std::size_t> DiskFile::Write(const u64 offset, const std::size_t lengt
     if (!mode.write_flag)
         return ResultInvalidOpenFlags;
 
-    file->Seek(offset, SEEK_SET);
-    std::size_t written = file->WriteBytes(buffer, length);
-    if (flush)
-        file->Flush();
+    if (!file->Seek(static_cast<s64>(offset), SEEK_SET)) {
+        LOG_ERROR(Service_FS, "Seek failed writing {} at offset 0x{:x}", file->Filename(), offset);
+        return ResultInsufficientSpace;
+    }
+    const std::size_t written = file->WriteBytes(buffer, length);
+    if (written != length || !file->IsGood()) {
+        LOG_ERROR(Service_FS, "Write failed on {}: requested={}, written={}", file->Filename(),
+                  length, written);
+        return ResultInsufficientSpace;
+    }
+    if (flush && !file->Flush()) {
+        LOG_ERROR(Service_FS, "Flush failed writing {}", file->Filename());
+        return ResultInsufficientSpace;
+    }
     return written;
 }
 
@@ -44,8 +61,10 @@ u64 DiskFile::GetSize() const {
 }
 
 bool DiskFile::SetSize(const u64 size) const {
-    file->Resize(size);
-    file->Flush();
+    if (!file->Resize(size) || !file->Flush()) {
+        LOG_ERROR(Service_FS, "SetSize({}) failed on {}", size, file->Filename());
+        return false;
+    }
     return true;
 }
 

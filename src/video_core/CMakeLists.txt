@@ -28,15 +28,26 @@ add_library(video_core STATIC EXCLUDE_FROM_ALL
     rasterizer_interface.h
     renderer_base.cpp
     renderer_base.h
+    pica/cover_cache.h
     pica/dirty_regs.h
+    pica/draw_facts.cpp
     pica/geometry_pipeline.cpp
     pica/geometry_pipeline.h
+    pica/list_handover.cpp
+    pica/list_handover.h
+    pica/list_repeat.cpp
+    pica/list_repeat_policy.h
     pica/pica_core.cpp
     pica/pica_core.h
+    pica/pica_core_internal.h
+    pica/pica_debug.cpp
+    pica/pica_debug.h
     pica/output_vertex.cpp
     pica/output_vertex.h
     pica/primitive_assembly.cpp
     pica/primitive_assembly.h
+    pica/program_analysis.cpp
+    pica/program_analysis.h
     pica/regs_external.h
     pica/regs_framebuffer.h
     pica/regs_internal.cpp
@@ -54,6 +65,8 @@ add_library(video_core STATIC EXCLUDE_FROM_ALL
     pica/packed_attribute.h
     pica/vertex_loader.cpp
     pica/vertex_loader.h
+    pica/wide_screen.cpp
+    pica/wide_screen_policy.h
     rasterizer_cache/framebuffer_base.h
     rasterizer_cache/node_pool.h
     rasterizer_cache/pixel_format.cpp
@@ -118,6 +131,18 @@ add_library(video_core STATIC EXCLUDE_FROM_ALL
     work_rules/repeated_run_rule.h
     work_rules/twin_pass_rule.cpp
     work_rules/twin_pass_rule.h
+    frame_liveness_explain.cpp
+    heuristics/downscaled_target_policy.h
+    heuristics/late_readback_policy.h
+    heuristics/pacing_policy.h
+    heuristics/resolution_policy.h
+    heuristics/scale_policy.h
+    liveness/column_use.h
+    liveness/frame_graph.cpp
+    liveness/frame_graph.h
+    liveness/memory_ranges.cpp
+    liveness/memory_ranges.h
+    liveness/trust_policy.h
 )
 
 if (ENABLE_SOFTWARE_RENDERER)
@@ -182,14 +207,19 @@ if (ENABLE_VULKAN)
         renderer_vulkan/renderer_vulkan.h
         renderer_vulkan/vk_blit_helper.cpp
         renderer_vulkan/vk_blit_helper.h
+        renderer_vulkan/vk_clear_substitution.h
         renderer_vulkan/vk_common.cpp
         renderer_vulkan/vk_common.h
+        renderer_vulkan/vk_depth_first.h
+        renderer_vulkan/vk_depth_first_policy.h
         renderer_vulkan/vk_descriptor_update_queue.cpp
         renderer_vulkan/vk_descriptor_update_queue.h
+        renderer_vulkan/vk_draw_reuse_policy.h
         renderer_vulkan/vk_graphics_pipeline.cpp
         renderer_vulkan/vk_graphics_pipeline.h
         renderer_vulkan/vk_guest_memory.cpp
         renderer_vulkan/vk_guest_memory.h
+        renderer_vulkan/vk_in_place_policy.h
         renderer_vulkan/vk_master_semaphore.cpp
         renderer_vulkan/vk_master_semaphore.h
         renderer_vulkan/vk_memory_util.cpp
@@ -197,6 +227,10 @@ if (ENABLE_VULKAN)
         renderer_vulkan/vk_rasterizer.cpp
         renderer_vulkan/vk_rasterizer.h
         renderer_vulkan/vk_rasterizer_cache.cpp
+        renderer_vulkan/vk_rasterizer_clear_substitution.cpp
+        renderer_vulkan/vk_rasterizer_depth_first.cpp
+        renderer_vulkan/vk_rasterizer_list_results.cpp
+        renderer_vulkan/vk_rasterizer_stand_in.cpp
         renderer_vulkan/vk_scheduler.cpp
         renderer_vulkan/vk_scheduler.h
         renderer_vulkan/vk_resource_pool.cpp
@@ -213,6 +247,7 @@ if (ENABLE_VULKAN)
         $<$<NOT:$<BOOL:${ENABLE_LIBRETRO}>>:renderer_vulkan/vk_present_window.h>
         renderer_vulkan/vk_render_manager.cpp
         renderer_vulkan/vk_render_manager.h
+        renderer_vulkan/vk_render_pass_policy.h
         renderer_vulkan/vk_shader_disk_cache.cpp
         renderer_vulkan/vk_shader_disk_cache.h
         renderer_vulkan/vk_shader_preset.cpp
@@ -229,6 +264,8 @@ if (ENABLE_VULKAN)
         renderer_vulkan/vk_texture_runtime.h
         shader/generator/spv_fs_shader_gen.cpp
         shader/generator/spv_fs_shader_gen.h
+        shader/generator/spv_vs_shader_gen.cpp
+        shader/generator/spv_vs_shader_gen.h
     )
     target_link_libraries(video_core PRIVATE vulkan-headers vma sirit SPIRV glslang)
 endif()

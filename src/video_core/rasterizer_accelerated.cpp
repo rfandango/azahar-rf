@@ -311,9 +311,7 @@ void RasterizerAccelerated::SyncDrawUniforms() {
         fs_data_dirty = true;
     }
 
-    // Shaders made the old way (a profiling switch) take these values as they used to be
-    const bool legacy_shaders =
-        (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyStageRounding) != 0;
+    constexpr bool legacy_shaders = false;
 
     // Sync texenv uniforms
     if (dirty.CheckTexEnv()) {

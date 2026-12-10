@@ -75,8 +75,7 @@ void KernelSystem::SetCurrentProcess(const std::shared_ptr<Process>& process) {
     // a second, and nearly always with the process that is current already. Copying a
     // shared pointer is two atomic operations: here and below a pointer that does not
     // change is not assigned again.
-    if (current_process != process ||
-        (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyEmulationOverheads)) {
+    if (current_process != process) {
         current_process = process;
     }
     SetCurrentMemoryPageTable(process->vm_manager.page_table);
@@ -196,11 +195,8 @@ void KernelSystem::SetRunning804MHz(bool enable) {
     // system left as it is. A title made for that speed does not get its frames done in time
     // with a third of it.
     constexpr u32 NEW_3DS_MULTIPLIER = 3;
-    const bool as_before =
-        (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyProcessorClock) != 0;
-    const u32 multiplier = enable && !as_before ? NEW_3DS_MULTIPLIER : 1;
-    LOG_INFO(Kernel, "Processor clock: {} MHz{}", 268 * multiplier,
-             enable && as_before ? " (804 MHz asked for)" : "");
+    const u32 multiplier = enable ? NEW_3DS_MULTIPLIER : 1;
+    LOG_INFO(Kernel, "Processor clock: {} MHz", 268 * multiplier);
     timing.SetProcessorClockMultiplier(multiplier);
 }
 

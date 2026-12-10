@@ -59,6 +59,7 @@ import org.citra.citra_emu.features.settings.utils.SettingsFile
 import org.citra.citra_emu.fragments.IndeterminateProgressDialogFragment
 import org.citra.citra_emu.model.Game
 import org.citra.citra_emu.utils.BuildUtil
+import org.citra.citra_emu.utils.BundledMods
 import org.citra.citra_emu.utils.FileUtil
 import org.citra.citra_emu.utils.GameIconUtils
 import org.citra.citra_emu.utils.Log
@@ -227,6 +228,17 @@ class GameAdapter(
                 } else {
                     View.VISIBLE
                 }
+
+            val mods = if (game.titleId != 0L) {
+                BundledMods.modsFor(activity, game.titleId)
+            } else {
+                emptyList()
+            }
+            val has60 = mods.any { !it.addon && it.fps == 60 }
+            val has120 = mods.any { !it.addon && it.fps == 120 }
+            binding.badgeMod120.visibility = if (has120) View.VISIBLE else View.GONE
+            binding.badgeMod60.visibility = if (has60) View.VISIBLE else View.GONE
+            binding.layoutModBadges.visibility = if (has60 || has120) View.VISIBLE else View.GONE
 
             binding.cardContents.setBackgroundColor(
                 MaterialColors.getColor(
@@ -535,8 +547,53 @@ class GameAdapter(
         GameIconUtils.loadGameIcon(activity, game, bottomSheetView.findViewById(R.id.game_icon))
 
         bottomSheetView.findViewById<MaterialButton>(R.id.about_game_play).setOnClickListener {
+            bottomSheetDialog.dismiss()
             val action = HomeNavigationDirections.actionGlobalEmulationActivity(holder.game)
             view.findNavController().navigate(action)
+        }
+
+        val loadStateButton = bottomSheetView.findViewById<MaterialButton>(R.id.load_state)
+        val savestates = if (game.titleId != 0L) {
+            NativeLibrary.getSavestateInfoForTitle(game.titleId)?.sortedBy { it.slot }
+        } else {
+            null
+        }
+        if (savestates.isNullOrEmpty()) {
+            loadStateButton.alpha = 0.38f
+            loadStateButton.setOnClickListener {
+                Toast.makeText(context, R.string.no_savestates, Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            loadStateButton.setOnClickListener {
+                val labels = savestates.map { info ->
+                    if (info.slot == NativeLibrary.QUICKSAVE_SLOT) {
+                        context.getString(R.string.emulation_occupied_quicksave_slot, info.time)
+                    } else {
+                        context.getString(
+                            R.string.emulation_occupied_state_slot,
+                            info.slot,
+                            info.time
+                        )
+                    }
+                }.toTypedArray()
+
+                MaterialAlertDialogBuilder(context)
+                    .setTitle(R.string.emulation_load_state)
+                    .setItems(labels) { _, which ->
+                        val chosen = savestates[which]
+                        preferences.edit()
+                            .putLong(holder.game.keyLastPlayedTime, System.currentTimeMillis())
+                            .apply()
+                        bottomSheetDialog.dismiss()
+                        val action = HomeNavigationDirections.actionGlobalEmulationActivity(
+                            holder.game,
+                            chosen.slot
+                        )
+                        view.findNavController().navigate(action)
+                    }
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .show()
+            }
         }
 
         bottomSheetView.findViewById<TextView>(R.id.about_game_playtime).text =
@@ -698,14 +755,8 @@ class GameAdapter(
         }
 
         bottomSheetView.findViewById<MaterialButton>(R.id.delete_cache).setOnClickListener {
-            val options =
-                arrayOf(context.getString(R.string.vulkan), context.getString(R.string.opengles))
-            var selectedIndex = -1
-            val dialog = MaterialAlertDialogBuilder(context)
-                .setTitle(R.string.delete_cache_select_backend)
-                .setSingleChoiceItems(options, -1) { dialog, which ->
-                    selectedIndex = which
-                }
+            MaterialAlertDialogBuilder(context)
+                .setTitle(R.string.delete_shader_cache)
                 .setPositiveButton(android.R.string.ok) { _, _ ->
                     val progToast = Toast.makeText(
                         CitraApplication.appContext,
@@ -715,15 +766,7 @@ class GameAdapter(
                     progToast.show()
 
                     activity.lifecycleScope.launch(Dispatchers.IO) {
-                        when (selectedIndex) {
-                            0 -> {
-                                NativeLibrary.deleteVulkanShaderCache(game.titleId)
-                            }
-
-                            1 -> {
-                                NativeLibrary.deleteOpenGLShaderCache(game.titleId)
-                            }
-                        }
+                        NativeLibrary.deleteVulkanShaderCache(game.titleId)
 
                         activity.runOnUiThread {
                             progToast.cancel()
@@ -738,21 +781,7 @@ class GameAdapter(
                 .setNegativeButton(android.R.string.cancel) { dialog, _ ->
                     dialog.dismiss()
                 }
-                .create()
-
-            dialog.setOnShowListener {
-                val positiveButton = dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
-
-                positiveButton.isEnabled = false
-
-                val listView = dialog.listView
-                listView.setOnItemClickListener { _, _, position, _ ->
-                    selectedIndex = position
-                    positiveButton.isEnabled = true
-                }
-            }
-
-            dialog.show()
+                .show()
         }
 
         val bottomSheetBehavior = bottomSheetDialog.getBehavior()

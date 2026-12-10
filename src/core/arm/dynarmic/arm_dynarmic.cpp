@@ -459,7 +459,9 @@ ARM_Dynarmic::ARM_Dynarmic(Core::System& system_, Memory::MemorySystem& memory_,
     : ARM_Interface(core_id_, timer_), system(system_), memory(memory_),
       cb(std::make_unique<DynarmicUserCallbacks>(*this)),
       exclusive_monitor{dynamic_cast<Core::DynarmicExclusiveMonitor&>(exclusive_monitor_)} {
-    SetPageTable(memory.GetCurrentPageTable());
+    if (auto page_table = memory.GetCurrentPageTable()) {
+        SetPageTable(page_table);
+    }
 }
 
 ARM_Dynarmic::~ARM_Dynarmic() = default;
@@ -553,33 +555,39 @@ void ARM_Dynarmic::Step() {
 }
 
 void ARM_Dynarmic::SetPC(u32 pc) {
-    jit->Regs()[15] = pc;
+    if (jit) {
+        jit->Regs()[15] = pc;
+    }
 }
 
 u32 ARM_Dynarmic::GetPC() const {
-    return jit->Regs()[15];
+    return jit ? jit->Regs()[15] : 0;
 }
 
 u32 ARM_Dynarmic::GetReg(int index) const {
-    return jit->Regs()[index];
+    return jit ? jit->Regs()[index] : 0;
 }
 
 void ARM_Dynarmic::SetReg(int index, u32 value) {
-    jit->Regs()[index] = value;
+    if (jit) {
+        jit->Regs()[index] = value;
+    }
 }
 
 u32 ARM_Dynarmic::GetVFPReg(int index) const {
-    return jit->ExtRegs()[index];
+    return jit ? jit->ExtRegs()[index] : 0;
 }
 
 void ARM_Dynarmic::SetVFPReg(int index, u32 value) {
-    jit->ExtRegs()[index] = value;
+    if (jit) {
+        jit->ExtRegs()[index] = value;
+    }
 }
 
 u32 ARM_Dynarmic::GetVFPSystemReg(VFPSystemRegister reg) const {
     switch (reg) {
     case VFP_FPSCR:
-        return jit->Fpscr();
+        return jit ? jit->Fpscr() : 0;
     case VFP_FPEXC:
         return fpexc;
     default:
@@ -592,7 +600,9 @@ u32 ARM_Dynarmic::GetVFPSystemReg(VFPSystemRegister reg) const {
 void ARM_Dynarmic::SetVFPSystemReg(VFPSystemRegister reg, u32 value) {
     switch (reg) {
     case VFP_FPSCR:
-        jit->SetFpscr(value);
+        if (jit) {
+            jit->SetFpscr(value);
+        }
         return;
     case VFP_FPEXC:
         fpexc = value;
@@ -603,11 +613,13 @@ void ARM_Dynarmic::SetVFPSystemReg(VFPSystemRegister reg, u32 value) {
 }
 
 u32 ARM_Dynarmic::GetCPSR() const {
-    return jit->Cpsr();
+    return jit ? jit->Cpsr() : 0;
 }
 
 void ARM_Dynarmic::SetCPSR(u32 cpsr) {
-    jit->SetCpsr(cpsr);
+    if (jit) {
+        jit->SetCpsr(cpsr);
+    }
 }
 
 u32 ARM_Dynarmic::GetCP15Register(CP15Register reg) const {
@@ -653,7 +665,7 @@ void ARM_Dynarmic::LoadContext(const ThreadContext& ctx) {
 }
 
 void ARM_Dynarmic::PrepareReschedule() {
-    if (jit->IsExecuting()) {
+    if (jit && jit->IsExecuting()) {
         jit->HaltExecution();
     }
 }
@@ -665,7 +677,9 @@ void ARM_Dynarmic::ClearInstructionCache() {
 }
 
 void ARM_Dynarmic::InvalidateCacheRange(u32 start_address, std::size_t length) {
-    jit->InvalidateCacheRange(start_address, length);
+    if (jit) {
+        jit->InvalidateCacheRange(start_address, length);
+    }
 }
 
 void ARM_Dynarmic::DumpBlockLocations(std::FILE* out) const {
@@ -697,7 +711,9 @@ void ARM_Dynarmic::DumpRecompiledCode(std::FILE* out) const {
 }
 
 void ARM_Dynarmic::ClearExclusiveState() {
-    jit->ClearExclusiveState();
+    if (jit) {
+        jit->ClearExclusiveState();
+    }
 }
 
 std::shared_ptr<Memory::PageTable> ARM_Dynarmic::GetPageTable() const {
@@ -705,12 +721,17 @@ std::shared_ptr<Memory::PageTable> ARM_Dynarmic::GetPageTable() const {
 }
 
 void ARM_Dynarmic::SetPageTable(const std::shared_ptr<Memory::PageTable>& page_table) {
+    // An idle core with no process mapped never executes guest code; defer JIT creation until a
+    // real page table is installed instead of allocating throwaway code caches during Init/load.
+    if (!page_table) {
+        current_page_table = nullptr;
+        jit = nullptr;
+        return;
+    }
     // The table that is set already means the same recompiler with the registers it has:
     // nothing to save, look up and load back. This is called at every switch between the
     // emulated cores, which mostly run threads of one process.
-    if (jit != nullptr && current_page_table == page_table &&
-        (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyEmulationOverheads) ==
-            0) {
+    if (jit != nullptr && current_page_table == page_table) {
         return;
     }
     current_page_table = page_table;
@@ -767,11 +788,7 @@ std::unique_ptr<Dynarmic::A32::Jit> ARM_Dynarmic::MakeJit() {
     config.coprocessors[15] = std::make_shared<DynarmicCP15>(cp15_state);
     config.define_unpredictable_behaviour = true;
 
-    // The recompiler's dispatcher looks in its own table of recent blocks before it calls out
-    // for one; a profiling switch has it call out every time, as it used to
-    if (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyDispatcher) {
-        config.optimizations &= ~Dynarmic::OptimizationFlag::FastDispatch;
-    }
+    // FastDispatch stays enabled in the recompiler's dispatcher.
 
     // Where the guest's registers are while its code runs: in the host's, unless the
     // profiling switch asks for the state in memory as it used to be
@@ -794,10 +811,8 @@ std::unique_ptr<Dynarmic::A32::Jit> ARM_Dynarmic::MakeJit() {
     config.conditional_instructions_in_blocks =
         (Common::TraceMarkers::Experiments3() &
          Common::TraceMarkers::ConditionalInstructionsSplitBlocks) == 0;
-    // Loads of constants next to the code are made as constants, unless the profiling switch
-    // asks for them as loads
-    fold_read_only_loads =
-        (Common::TraceMarkers::Experiments3() & Common::TraceMarkers::LegacyLiteralLoads) == 0;
+    // Loads of constants next to the code are folded as constants.
+    fold_read_only_loads = true;
     config.fold_read_only_loads = fold_read_only_loads;
     config.share_host_addresses =
         (Common::TraceMarkers::Experiments3() & Common::TraceMarkers::ShareHostAddresses) != 0;
@@ -815,8 +830,7 @@ std::unique_ptr<Dynarmic::A32::Jit> ARM_Dynarmic::MakeJit() {
 #endif
 
 #if CITRA_ARCH(arm64) && defined(__linux__)
-    config.translate_directly =
-        (Common::TraceMarkers::Experiments4() & Common::TraceMarkers::LegacyTranslation) == 0;
+    config.translate_directly = true;
     config.direct_translation_without =
         (Common::TraceMarkers::Experiments4() & Common::TraceMarkers::TranslationWithout) / 256;
     if (AheadTranslation* const ahead = system.GetAheadTranslation();

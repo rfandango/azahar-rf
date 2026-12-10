@@ -418,12 +418,7 @@ void RasterizerOpenGL::SetupVertexArray(u8* array_ptr, GLintptr buffer_offset,
         const u32 data_size = loader.byte_count * vertex_num;
 
         res_cache.FlushRegion(data_addr, data_size);
-        // (Memory the game has not mapped reads as zeros, not through a null pointer)
-        if (const u8* const src = memory.GetPhysicalPointer(data_addr); src != nullptr) {
-            std::memcpy(array_ptr, src, data_size);
-        } else {
-            std::memset(array_ptr, 0, data_size);
-        }
+        std::memcpy(array_ptr, memory.GetPhysicalPointer(data_addr), data_size);
 
         array_ptr += data_size;
         buffer_offset += data_size;
@@ -604,14 +599,11 @@ bool RasterizerOpenGL::Draw(bool accelerate, bool is_indexed) {
     state.draw.draw_framebuffer = framebuffer->Handle();
 
     // Sync the viewport
-    // (In whole pixels: glViewport takes no others)
     const auto viewport = fb_helper.Viewport();
-    state.viewport.x = static_cast<GLint>(std::lround(viewport.x));
-    state.viewport.y = static_cast<GLint>(std::lround(viewport.y));
-    state.viewport.width =
-        static_cast<GLsizei>(std::lround(viewport.x + viewport.width)) - state.viewport.x;
-    state.viewport.height =
-        static_cast<GLsizei>(std::lround(viewport.y + viewport.height)) - state.viewport.y;
+    state.viewport.x = static_cast<GLint>(viewport.x);
+    state.viewport.y = static_cast<GLint>(viewport.y);
+    state.viewport.width = static_cast<GLsizei>(viewport.width);
+    state.viewport.height = static_cast<GLsizei>(viewport.height);
 
     // Viewport can have negative offsets or larger dimensions than our framebuffer sub-rect.
     // Enable scissor test to prevent drawing outside of the framebuffer region

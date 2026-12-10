@@ -69,6 +69,10 @@ public:
     /// See DspInterface::ProduceFrameAhead. Audio thread, with the production mutex held.
     bool MixFrameAhead();
 
+    void PrepareForStateLoad();
+    void RebindTiming();
+    void FinishStateLoad();
+
 private:
     /// Frames the audio thread may mix between two ticks of the emulation: half a second of
     /// them. An emulation that stands still for longer than that is paused, or loading a
@@ -103,6 +107,9 @@ private:
 
     /// Written with the production mutex held: the audio thread reads it
     DspState dsp_state = DspState::Off;
+    /// True while a save-state load is deserializing DSP + FCRAM state (audio thread outputs
+    /// silence under production_mutex without touching half-restored FCRAM).
+    bool loading_state = false;
     /// Frames the audio thread mixed since the emulation's last tick
     u32 frames_ahead = 0;
     /// What the last frame was multiplied by at its end: one, but around the limit of frames
@@ -614,7 +621,7 @@ void DspHle::Impl::TickWithoutFrame() {
 }
 
 bool DspHle::Impl::MixFrameAhead() {
-    if (dsp_state != DspState::On || frames_ahead >= MOST_FRAMES_AHEAD) {
+    if (loading_state || dsp_state != DspState::On || frames_ahead >= MOST_FRAMES_AHEAD) {
         return false;
     }
     frames_ahead++;
@@ -689,8 +696,58 @@ DspHle::~DspHle() {
     impl.reset();
 }
 
+void DspHle::Impl::PrepareForStateLoad() {
+    core_timing.UnscheduleEvent(tick_event, 0);
+    tick_event = nullptr;
+    {
+        std::scoped_lock lock{parent.production_mutex};
+        loading_state = true;
+        dsp_state = DspState::Off;
+        frames_ahead = 0;
+        output_gain = 1.0f;
+        sleep_pending = false;
+        sleep_reply_frames = 0;
+        interrupt_handler = nullptr;
+    }
+    aac_decoder->Reset();
+    ResetPipes();
+}
+
+void DspHle::Impl::RebindTiming() {
+    tick_event =
+        core_timing.RegisterEvent("AudioCore::DspHle::tick_event", [this](u64, s64 cycles_late) {
+            this->AudioTickCallback(cycles_late);
+        });
+    core_timing.ScheduleEvent(audio_frame_ticks, tick_event);
+}
+
+void DspHle::Impl::FinishStateLoad() {
+    std::scoped_lock lock{parent.production_mutex};
+    loading_state = false;
+    frames_ahead = 0;
+    output_gain = 1.0f;
+}
+
 bool DspHle::ProduceFrameAhead() {
     return impl && impl->MixFrameAhead();
+}
+
+void DspHle::PrepareForStateLoad() {
+    if (impl) {
+        impl->PrepareForStateLoad();
+    }
+}
+
+void DspHle::RebindTiming() {
+    if (impl) {
+        impl->RebindTiming();
+    }
+}
+
+void DspHle::FinishStateLoad() {
+    if (impl) {
+        impl->FinishStateLoad();
+    }
 }
 
 u16 DspHle::RecvData(u32 register_number) {

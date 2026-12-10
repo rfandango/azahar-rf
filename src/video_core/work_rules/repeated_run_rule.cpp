@@ -51,21 +51,67 @@ void RepeatedRunRule::Note(PAddr start, PAddr end) {
     }
 }
 
-void RepeatedRunRule::NoteDraw(const Pica::RegsInternal& regs) {
+void RepeatedRunRule::NoteInitialized(PAddr start, PAddr end) {
+    const Memory memory{start, end};
+    if (start >= end || std::ranges::find(initialized, memory) != initialized.end()) {
+        return;
+    }
+    if (initialized.size() < MAX_MEMORY) {
+        initialized.push_back(memory);
+    }
+}
+
+bool RepeatedRunRule::IsInitialized(PAddr start, PAddr end) const {
+    return std::ranges::any_of(initialized, [start, end](const Memory& memory) {
+        return memory.start <= start && memory.end >= end;
+    });
+}
+
+bool RepeatedRunRule::HasFeedback() const {
+    if (uninitialized_blended) {
+        return true;
+    }
+    return std::ranges::any_of(uninitialized_written, [this](const Memory& memory) {
+        return std::ranges::any_of(sampled, [&memory](PAddr address) {
+            return address >= memory.start && address < memory.end;
+        });
+    });
+}
+
+void RepeatedRunRule::NoteDraw(DrawFacts& facts) {
+    const Pica::RegsInternal& regs = facts.Regs();
     const auto& framebuffer = regs.framebuffer.framebuffer;
     const std::array<u32, 4> targets{regs.reg_array[0x11C], regs.reg_array[0x11D],
                                      regs.reg_array[0x11E],
                                      (regs.reg_array[0x116] << 16) ^ regs.reg_array[0x117]};
+    const u32 pixels = framebuffer.GetWidth() * framebuffer.GetHeight();
+    const PAddr colour = framebuffer.GetColorBufferPhysicalAddress();
+    const u32 colour_bytes =
+        pixels * Pica::FramebufferRegs::BytesPerColorPixel(framebuffer.color_format);
     if (targets != last_targets) {
         last_targets = targets;
-        const u32 pixels = framebuffer.GetWidth() * framebuffer.GetHeight();
-        if (const PAddr colour = framebuffer.GetColorBufferPhysicalAddress(); colour != 0) {
-            Note(colour, colour + pixels * Pica::FramebufferRegs::BytesPerColorPixel(
-                                               framebuffer.color_format));
+        if (colour != 0) {
+            Note(colour, colour + colour_bytes);
         }
         if (const PAddr depth = framebuffer.GetDepthBufferPhysicalAddress(); depth != 0) {
             Note(depth, depth + pixels * Pica::FramebufferRegs::BytesPerDepthPixel(
                                              framebuffer.depth_format));
+        }
+    }
+    // Track writes to colour buffers that were never cleared/overwritten inside this run:
+    // blending into or sampling such a buffer carries Run 1 state into Run 2 (MGS3D 1808CA00).
+    if (colour != 0 && colour_bytes != 0 && !IsInitialized(colour, colour + colour_bytes)) {
+        if (facts.MayOverwriteColour() && facts.CoversViewportExactly()) {
+            NoteInitialized(colour, colour + colour_bytes);
+        } else {
+            const Memory mem{colour, colour + colour_bytes};
+            if (std::ranges::find(uninitialized_written, mem) == uninitialized_written.end() &&
+                uninitialized_written.size() < MAX_MEMORY) {
+                uninitialized_written.push_back(mem);
+            }
+            if (regs.framebuffer.output_merger.alphablend_enable != 0) {
+                uninitialized_blended = true;
+            }
         }
     }
     const auto& main_config = regs.texturing.main_config;
@@ -104,6 +150,7 @@ bool RepeatedRunRule::Touches(PAddr start, PAddr end) const {
 }
 
 void RepeatedRunRule::Begin(const Fill& fill) {
+    verifying = false;
     phase = Phase::First;
     fresh = false;
     first_fill = fill;
@@ -112,6 +159,9 @@ void RepeatedRunRule::Begin(const Fill& fill) {
     recording = quick_alike;
     recorded = 0;
     touched.clear();
+    initialized.clear();
+    uninitialized_written.clear();
+    uninitialized_blended = false;
     sampled.clear();
     sampled_bits.fill(0);
     last_targets.fill(0);
@@ -123,6 +173,7 @@ void RepeatedRunRule::Begin(const Fill& fill) {
         first[0].fill = fill;
         recorded = 1;
         Note(fill.start, fill.end);
+        NoteInitialized(fill.start, fill.end);
     }
 }
 
@@ -132,12 +183,14 @@ void RepeatedRunRule::BeginSecond() {
     at = 0;
     left_out_now = 0;
     repeats = recording;
+    // (not while this run is carried out to be checked, nor for a while after a check failed)
     leaving_out =
-        recording && frames_alike >= frames_needed &&
+        recording && frames_alike >= frames_needed && !verifying && frame >= held_until &&
         (Common::TraceMarkers::Experiments3() & Common::TraceMarkers::KeepRepeatedPass) == 0;
 }
 
 void RepeatedRunRule::End(const char* why) {
+    verifying = false;
     if (phase == Phase::Second && left_out_now != 0) {
         LOG_INFO(HW_GPU,
                  "The image drawn twice from {:08X} is no longer: {} ({} pieces of the second run "
@@ -171,6 +224,9 @@ bool RepeatedRunRule::Repeats(bool same, const std::string& difference) {
 }
 
 Vote RepeatedRunRule::OnFill(const FillFacts& facts) {
+    if (!allowed) {
+        return Vote::Carry;
+    }
     const Fill fill{facts.start, facts.end, facts.config.value_32bit, facts.config.control & 0x300};
     switch (phase) {
     case Phase::Idle:
@@ -190,6 +246,7 @@ Vote RepeatedRunRule::OnFill(const FillFacts& facts) {
             piece.is_fill = true;
             piece.fill = fill;
             Note(fill.start, fill.end);
+            NoteInitialized(fill.start, fill.end);
         }
         return Vote::Carry;
     case Phase::Closed:
@@ -210,6 +267,9 @@ Vote RepeatedRunRule::OnFill(const FillFacts& facts) {
 }
 
 Vote RepeatedRunRule::OnDraw(DrawFacts& facts) {
+    if (!allowed) {
+        return Vote::Carry;
+    }
     if (phase == Phase::Idle) [[likely]] {
         fresh = false;
         return Vote::Carry;
@@ -251,7 +311,7 @@ Vote RepeatedRunRule::OnDraw(DrawFacts& facts) {
             piece.draw.has_output = facts.OutputHash(piece.draw.output);
         }
         recorded++;
-        NoteDraw(regs);
+        NoteDraw(facts);
         return Vote::Carry;
     }
 
@@ -293,14 +353,30 @@ Vote RepeatedRunRule::OnDraw(DrawFacts& facts) {
 }
 
 Vote RepeatedRunRule::OnTransfer(const TransferFacts& facts) {
+    if (!allowed) {
+        return Vote::Carry;
+    }
     const bool reads_image = facts.source < first_fill.end && first_fill.start < facts.source_end;
     switch (phase) {
     case Phase::First:
         if (reads_image && eyes.IsLeft(facts.dest, facts.dest_end)) {
+            if (recording && HasFeedback()) {
+                CITRA_FRAME_DUMP("  a run of {} pieces from {:08X} writes and reads/blends an "
+                                 "uncleared auxiliary buffer: not repeatable",
+                                 count, first_fill.start);
+                phase = Phase::Idle;
+                break;
+            }
             CITRA_FRAME_DUMP("  a run of {} pieces from a fill made the left eye's image{}", count,
                              recording ? "" : " (not on record)");
             phase = Phase::Closed;
             went_to = {facts.dest, facts.dest_end};
+            // Now and then, where the second run would be left out: it is carried out after
+            // all, and the image it leaves held against the one the first run left, kept here
+            // (the buffer the run's first fill clears is the one its image is taken out of)
+            verifying = verify != nullptr && recording && frames_alike >= frames_needed &&
+                        frame >= held_until && verify->Due() &&
+                        verify->Keep(first_fill.start, first_fill.end);
         } else {
             phase = Phase::Idle;
         }
@@ -340,9 +416,18 @@ Vote RepeatedRunRule::OnTransfer(const TransferFacts& facts) {
             End("its second run was not like the first");
             break;
         }
+        if (verifying) {
+            verifying = false;
+            if (verify->Differs(Name(), first_fill.start, first_fill.end)) {
+                held_until = frame + HELD_AFTER_CHECK;
+                End("its second run, carried out to be checked, made another image than its "
+                    "first");
+                break;
+            }
+        }
         last_alike = frame;
         frames_alike = std::min(frames_alike + 1, 1u << 20);
-        if (frames_alike == frames_needed) {
+        if (frames_alike == frames_needed && frame >= held_until) {
             LOG_INFO(HW_GPU,
                      "The game makes the image of the top screen twice from {:08X}, once for each "
                      "eye, and the two are the same: {} fills and draws each, every one of the "
@@ -363,6 +448,13 @@ Vote RepeatedRunRule::OnTransfer(const TransferFacts& facts) {
 void RepeatedRunRule::OnFrameEnd(const FrameFacts& facts) {
     eyes.Remember(facts.top_screen);
     frame++;
+    if (allowed != facts.second_eye_rules) {
+        // While it may not leave anything out it follows nothing. A run begins with the first
+        // fill after a transfer, which it sees for itself once it follows again.
+        allowed = facts.second_eye_rules;
+        phase = Phase::Idle;
+        fresh = false;
+    }
     if (frames_alike != 0 && frame - last_alike > FRAMES_WITHOUT) {
         if (frames_alike >= frames_needed) {
             LOG_INFO(HW_GPU,

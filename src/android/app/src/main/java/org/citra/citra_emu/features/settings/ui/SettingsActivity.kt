@@ -27,6 +27,7 @@ import org.citra.citra_emu.features.settings.model.CitraSettings
 import org.citra.citra_emu.features.settings.model.SettingsViewModel
 import org.citra.citra_emu.features.settings.model.StringSetting
 import org.citra.citra_emu.features.settings.utils.SettingsFile
+import org.citra.citra_emu.utils.BundledMods
 import org.citra.citra_emu.utils.InsetsHelper
 import org.citra.citra_emu.utils.RefreshRateUtil
 import org.citra.citra_emu.utils.SystemSaveGame
@@ -224,11 +225,22 @@ class SettingsActivity :
             } else {
                 ""
             }
+            val externalMods = if (editingSettings.hasOverride(StringSetting.EXTERNAL_MODS)) {
+                editingSettings.get(StringSetting.EXTERNAL_MODS)
+            } else {
+                ""
+            }
             editingSettings.clearAllOverrides()
-            if (mod.isEmpty()) {
+            if (mod.isNotEmpty()) {
+                editingSettings.setOverride(StringSetting.FPS_MOD, mod)
+                BundledMods.syncWideMod(this, editingSettings)
+            }
+            if (externalMods.isNotEmpty()) {
+                editingSettings.setOverride(StringSetting.EXTERNAL_MODS, externalMods)
+            }
+            if (editingSettings.getAllOverrides().isEmpty()) {
                 SettingsFile.deletePerAppFile(editingSettings.gameId)
             } else {
-                editingSettings.setOverride(StringSetting.FPS_MOD, mod)
                 SettingsFile.saveCustomFile(editingSettings)
             }
         } else {

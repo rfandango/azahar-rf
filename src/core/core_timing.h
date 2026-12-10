@@ -27,6 +27,7 @@
 #include <boost/serialization/split_member.hpp>
 #include <boost/serialization/vector.hpp>
 #include "common/common_types.h"
+#include "core/heuristics/clock_governor_policy.h"
 #include "common/logging/log.h"
 #include "common/threadsafe_queue.h"
 #include "core/global.h"
@@ -274,6 +275,10 @@ public:
 
     ~Timing() {};
 
+    /// Resets timers, event registry, and clock governor in place (for reusing Timing across
+    /// save-state loads without invalidating references held by kept-alive GPU/DSP subsystems).
+    void Reset(std::size_t num_cores, u32 cpu_clock_percentage, s64 override_base_ticks = -1);
+
     /**
      * Returns the event_type identifier. if name is not unique, it will assert.
      */
@@ -331,15 +336,10 @@ public:
      * before all of it ran slow, sound included. Waiting does not count there: giving a title
      * less does not make the GPU faster. Without `host_cpu` (zero) nothing goes below the
      * console's clock.
-     *
-     * With `reproducible` the title is given all it asked for whatever the host does: what
-     * the emulation does must then not depend on the machine it runs on (an input movie
-     * being recorded or played back).
      */
     void GovernProcessorClock(std::chrono::microseconds emulated,
                               std::chrono::microseconds host_work,
-                              std::chrono::microseconds host_cpu, double speed_limit,
-                              bool reproducible);
+                              std::chrono::microseconds host_cpu, double speed_limit);
 
     std::chrono::microseconds GetGlobalTimeUs() const;
 
@@ -372,19 +372,8 @@ private:
     /// the idle ticks of each core stood when the stretch began
     double processor_clock_granted = 1.0;
     double processor_clock_logged = 1.0;
-    struct ClockGovernor {
-        u32 vblanks = 0;
-        s64 emulated_us = 0;
-        s64 work_us = 0;
-        s64 cpu_us = 0;
-        /// Stretches in a row in which the thread's own work was too much at the console's
-        /// clock or below
-        u32 overloaded = 0;
-        bool has_baseline = false;
-        std::array<u64, 4> ticks{};
-        std::array<u64, 4> idle_ticks{};
-    };
-    ClockGovernor clock_governor;
+    /// Isolated processor-clock governor policy (core/heuristics/clock_governor_policy.h).
+    ClockGovernorPolicy clock_governor;
 
     // When true, the event queue can't be modified. Used while deserializing to workaround
     // destructor side effects.

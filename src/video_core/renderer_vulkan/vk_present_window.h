@@ -233,8 +233,6 @@ private:
     /// Whether the swapchain shows every image and tells when, which pacing needs
     std::atomic_bool can_pace{};
     u32 next_present_id{};
-    /// State of the LegacyPresentMode experiment the swapchain was made for
-    bool legacy_present_mode{};
     void* last_render_surface{};
     GpuSpanMeter copy_meter;
 

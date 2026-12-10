@@ -126,9 +126,7 @@ void DspInterface::SetSink(AudioCore::SinkType sink_type_, std::string_view audi
     // Settings are applied anew whenever one of them changes, the layout of the screens for one.
     // Closing the device and opening it again each time cuts the sound for as long as that
     // takes and leaves the output stage to find its footing again.
-    const bool as_before =
-        (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacySinkReload) != 0;
-    if (sink && sink_type == sink_type_ && sink_device == audio_device && !as_before) {
+    if (sink && sink_type == sink_type_ && sink_device == audio_device) {
         return;
     }
 
@@ -390,22 +388,7 @@ void DspInterface::OutputCallback(s16* buffer, std::size_t num_frames) {
             // so that they do not bleed into the next time the stretcher is enabled.
             time_stretcher.Clear();
         }
-        if (Common::TraceMarkers::Experiments() & Common::TraceMarkers::LegacyAudioOutput) {
-            // The presentation backend may run the emulation a fraction of a percent faster
-            // or slower to keep it in step with the display. The audio it produces is then
-            // played at that speed too, rather than piling up or running out.
-            const double ratio = Settings::values.enable_realtime_audio
-                                     ? 1.0
-                                     : system.frame_limiter.GetPacingScale();
-            if (ratio != 1.0 && ratio > 0.98 && ratio < 1.02) {
-                frames_written +=
-                    PopResampled(buffer + 2 * frames_written, num_frames - frames_written, ratio);
-            } else {
-                resampling = false;
-                frames_written += fifo.Pop(buffer, num_frames - frames_written);
-            }
-            dropped = DrainFifoBacklog(num_frames);
-        } else {
+        {
             // Played at the speed it is produced at, with a margin for when it comes late.
             // Sound is produced as emulated time passes, or more often than that to keep it
             // in step with real time.

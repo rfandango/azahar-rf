@@ -14,6 +14,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 #include <boost/serialization/array.hpp>
@@ -448,6 +449,8 @@ public:
 
     bool HasContent(u64 title_id, FS::MediaType mediatype, u64 content_index);
 
+    bool DeleteContent(u64 title_id, FS::MediaType mediatype, u64 content_index);
+
     const FileSys::Ticket* GetTicket(u64 title_id) const;
 
     const FileSys::TitleMetadata* GetTitleMetadata(
@@ -459,6 +462,7 @@ public:
 
 private:
     std::vector<FileSys::CIAContainer> cia_containers;
+    std::set<std::tuple<u64, FS::MediaType, u64>> deleted_contents;
 };
 
 /**
@@ -639,11 +643,22 @@ public:
          *      1 : MediaType
          *    2-3 : u64, Title ID
          *      4 : Content count
-         *      6 : Content IDs pointer
+         *      6 : Content indices pointer (u16 array)
          *  Outputs:
          *      1 : Result, 0 on success, otherwise error code
          */
         void DeleteContents(Kernel::HLERequestContext& ctx);
+
+        /**
+         * AM::IsDataTitleInUse service function
+         *  Inputs:
+         *      1 : MediaType
+         *    2-3 : u64, Title ID
+         *  Outputs:
+         *      1 : Result, 0 on success, otherwise error code
+         *      2 : u8, Whether the data title is currently in use
+         */
+        void IsDataTitleInUse(Kernel::HLERequestContext& ctx);
 
         /**
          * AM::GetProgramList service function

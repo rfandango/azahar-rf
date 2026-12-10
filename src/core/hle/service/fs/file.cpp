@@ -350,21 +350,30 @@ void File::SetSize(Kernel::HLERequestContext& ctx) {
 
     if (!backend->AllowsCachedReads() && !Settings::values.async_fs_operations) {
         IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
+        if (!backend->SetSize(size)) {
+            rb.Push(FileSys::ResultInsufficientSpace);
+            return;
+        }
         file->size = size;
-        backend->SetSize(size);
         rb.Push(ResultSuccess);
         return;
     }
 
+    struct AsyncSetSizeData {
+        bool ok{false};
+    };
+    auto async_data = std::make_shared<AsyncSetSizeData>();
     ctx.RunAsync(
-        [file, size, this](Kernel::HLERequestContext& ctx) {
-            file->size = size;
-            backend->SetSize(size);
+        [file, size, async_data, this](Kernel::HLERequestContext& ctx) {
+            async_data->ok = backend->SetSize(size);
+            if (async_data->ok) {
+                file->size = size;
+            }
             return 0;
         },
-        [](Kernel::HLERequestContext& ctx) {
+        [async_data](Kernel::HLERequestContext& ctx) {
             IPC::RequestBuilder rb(ctx, 1, 0);
-            rb.Push(ResultSuccess);
+            rb.Push(async_data->ok ? ResultSuccess : FileSys::ResultInsufficientSpace);
         },
         true);
 }
@@ -412,6 +421,7 @@ void File::Flush(Kernel::HLERequestContext& ctx) {
         IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
         backend->Flush();
         rb.Push(ResultSuccess);
+        return;
     }
 
     ctx.RunAsync(

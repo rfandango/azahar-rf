@@ -58,6 +58,7 @@ ResultVal<std::shared_ptr<SharedMemory>> KernelSystem::CreateSharedMemory(
 
         ASSERT_MSG(offset, "Not enough space in region to allocate shared memory!");
 
+        memory.InvalidatePhysicalRegion(Memory::FCRAM_PADDR + *offset, size);
         std::fill(memory.GetFCRAMPointer(*offset), memory.GetFCRAMPointer(*offset + size), 0);
         shared_memory->backing_blocks = {{memory.GetFCRAMRef(*offset), size}};
         shared_memory->holding_memory += MemoryRegionInfo::Interval(*offset, *offset + size);
@@ -103,6 +104,8 @@ std::shared_ptr<SharedMemory> KernelSystem::CreateSharedMemoryForApplet(
     for (const auto& interval : backing_blocks) {
         shared_memory->backing_blocks.emplace_back(memory.GetFCRAMRef(interval.lower()),
                                                    interval.upper() - interval.lower());
+        memory.InvalidatePhysicalRegion(Memory::FCRAM_PADDR + interval.lower(),
+                                        interval.upper() - interval.lower());
         std::fill(memory.GetFCRAMPointer(interval.lower()),
                   memory.GetFCRAMPointer(interval.upper()), 0);
     }

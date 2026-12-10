@@ -17,8 +17,16 @@ static constexpr float BOT_SCREEN_ASPECT_RATIO =
     static_cast<float>(Core::kScreenBottomHeight) / Core::kScreenBottomWidth;
 
 bool IsTopScreenWide() {
-    return Settings::values.wide_top_screen.GetValue() &&
-           Settings::values.graphics_api.GetValue() == Settings::GraphicsAPI::Vulkan;
+    if (!Settings::values.wide_top_screen.GetValue()) {
+        return false;
+    }
+#if defined(ENABLE_OPENGL) || defined(ENABLE_SOFTWARE_RENDERER)
+    // With Vulkan only, where the build has another renderer that could be set
+    return Settings::values.graphics_api.GetValue() == Settings::GraphicsAPI::Vulkan;
+#else
+    // (Vulkan is the one renderer of this build, whatever an older setting says)
+    return true;
+#endif
 }
 
 /// The width the top screen is shown in for its height of 240: its own, or that of 16:9

@@ -847,9 +847,7 @@ void Instance::CreateAllocator() {
         UNREACHABLE_MSG("Failed to initialize VMA with error {}", result);
     }
 
-    if ((Common::TraceMarkers::Experiments5() & Common::TraceMarkers::LegacyImageMemory) == 0) {
-        image_memory = new ImageMemory(*this);
-    }
+    image_memory = new ImageMemory(*this);
 }
 
 void Instance::CollectToolingInfo() {

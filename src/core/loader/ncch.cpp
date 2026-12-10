@@ -166,7 +166,6 @@ ResultStatus AppLoader_NCCH::LoadExec(std::shared_ptr<Kernel::Process>& process)
         // TODO(yuriks): Not sure if the bss size is added to the page-aligned .data size or just
         //               to the regular size. Playing it safe for now.
         u32 bss_page_size = (bss_size + 0xFFF) & ~0xFFF;
-        code.resize(code.size() + bss_page_size, 0);
 
         codeset->DataSegment().offset =
             codeset->RODataSegment().offset + codeset->RODataSegment().size;
@@ -176,14 +175,70 @@ ResultStatus AppLoader_NCCH::LoadExec(std::shared_ptr<Kernel::Process>& process)
                 Memory::CITRA_PAGE_SIZE +
             bss_page_size;
 
-        // Apply patches now that the entire codeset (including .bss) has been allocated: the
-        // built-in mod's in place of the user's patch files (both would patch the same code)
+        // Ensure `code` covers the entire mapped codeset (including expanded data pages from an
+        // override exheader such as Project Restoration's 3ds exheader, plus .bss).
+        const std::size_t mapped_end =
+            static_cast<std::size_t>(codeset->DataSegment().offset) + codeset->DataSegment().size;
+        code.resize(std::max(code.size() + bss_page_size, mapped_end), 0);
+
+        // Apply external code patches first, then stack any compatible built-in mod IPS on top.
         std::vector<u8> cartridge_code = code;
-        const ResultStatus patch_result = !mod.ips.empty()
-                                              ? FileSys::Patch::ApplyIpsPatch(mod.ips, code)
-                                              : overlay_ncch->ApplyCodePatch(code);
-        if (patch_result != ResultStatus::Success && patch_result != ResultStatus::ErrorNotUsed)
-            return patch_result;
+        FileSys::NCCHContainer::CodePatchInfo ext_info{};
+        const ResultStatus ext_result = overlay_ncch->ApplyCodePatch(code, &ext_info);
+        if (ext_result != ResultStatus::Success && ext_result != ResultStatus::ErrorNotUsed)
+            return ext_result;
+
+        std::vector<u8> post_ext_bps_code;
+        if (ext_info.used_bps) {
+            post_ext_bps_code = code;
+        }
+
+        bool mod_applied = false;
+        std::vector<BootCode::Stretch> mod_stretches;
+        if (!mod.ips.empty()) {
+            mod_stretches = BootCode::IpsStretches(mod.ips);
+            bool conflict = false;
+            if (ext_info.applied && !ext_info.used_bps) {
+                for (const auto& [a_at, a_size] : ext_info.ips_stretches) {
+                    for (const auto& [b_at, b_size] : mod_stretches) {
+                        if (a_at < b_at + b_size && b_at < a_at + a_size) {
+                            conflict = true;
+                            break;
+                        }
+                    }
+                    if (conflict) {
+                        break;
+                    }
+                }
+            } else if (ext_info.used_bps && !overlay_ncch->HasExHeaderOverride()) {
+                for (const auto& [offset, size] : mod_stretches) {
+                    if (size <= 16 && offset + size <= code.size() &&
+                        offset + size <= cartridge_code.size() &&
+                        std::memcmp(code.data() + offset, cartridge_code.data() + offset, size) !=
+                            0) {
+                        conflict = true;
+                        break;
+                    }
+                }
+            }
+
+            if (conflict) {
+                LOG_WARNING(Loader,
+                            "Built-in mod {} skipped: its patch overlaps an external code patch",
+                            mod.name);
+                FileSys::BundledMods::AddNotice(fmt::format(
+                    "{} was not applied because it conflicts with an external code patch.",
+                    mod.name));
+                FileSys::BundledMods::Cancel();
+            } else {
+                const ResultStatus mod_result = FileSys::Patch::ApplyIpsPatch(mod.ips, code);
+                if (mod_result != ResultStatus::Success)
+                    return mod_result;
+                mod_applied = true;
+            }
+        } else if (mod.active) {
+            mod_applied = true;
+        }
 
         // What this boot made of the game's code, for save states saved with other code (see
         // Loader::BootCode)
@@ -205,17 +260,32 @@ ResultStatus AppLoader_NCCH::LoadExec(std::shared_ptr<Kernel::Process>& process)
                 return BootCode::Segment{s.offset, s.addr, s.size};
             };
             std::string patch;
-            if (mod.active) {
+            if (mod_applied && ext_info.applied) {
+                patch = mod.name + " + external mod";
+            } else if (mod_applied) {
                 patch = mod.name;
-            } else if (patch_result == ResultStatus::Success) {
+            } else if (ext_info.applied) {
                 patch = "The code patch from the load/mods folder";
             }
-            BootCode::Keep(program_id,
-                           {segment(codeset->CodeSegment()), segment(codeset->RODataSegment()),
-                            segment(codeset->DataSegment())},
-                           code, std::move(cartridge_code), own_data_size, std::move(patch),
-                           mod.ips.empty() ? std::vector<BootCode::Stretch>{}
-                                           : BootCode::IpsStretches(mod.ips));
+            if (ext_info.used_bps) {
+                // External BPS (e.g. Project Restoration) transforms the base binary; track only
+                // built-in stretches on top of it so toggling built-in mods works with save states.
+                BootCode::Keep(program_id,
+                               {segment(codeset->CodeSegment()), segment(codeset->RODataSegment()),
+                                segment(codeset->DataSegment())},
+                               code, std::move(post_ext_bps_code), own_data_size, std::move(patch),
+                               mod_applied ? mod_stretches : std::vector<BootCode::Stretch>{});
+            } else {
+                std::vector<BootCode::Stretch> written = ext_info.ips_stretches;
+                if (mod_applied) {
+                    written.insert(written.end(), mod_stretches.begin(), mod_stretches.end());
+                }
+                BootCode::Keep(program_id,
+                               {segment(codeset->CodeSegment()), segment(codeset->RODataSegment()),
+                                segment(codeset->DataSegment())},
+                               code, std::move(cartridge_code), own_data_size, std::move(patch),
+                               std::move(written));
+            }
         }
 
         codeset->entrypoint = codeset->CodeSegment().addr;

@@ -9,6 +9,7 @@
 #include <string>
 #include <utility>
 #include "common/assert.h"
+#include "common/checked.h"
 #include "common/hitch_tracker.h"
 #include "common/logging/log.h"
 #include "common/microprofile.h"
@@ -477,6 +478,7 @@ void Scheduler::DispatchWork() {
 
 void Scheduler::WorkerThread(std::stop_token stop_token) {
     Common::SetCurrentThreadName("VulkanWorker");
+    Common::Checked::SetRole(Common::Checked::Role::VulkanWorker);
 
     const auto TryPopQueue{[this](auto& work) -> bool {
         if (work_queue.empty()) {

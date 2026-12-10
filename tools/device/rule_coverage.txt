@@ -1,0 +1,38 @@
+# What the rules that leave work out (src/video_core/work_rules.h) cover, game by game.
+# Checked by tools/device/rule_coverage.sh, which runs each game to the scene named and
+# compares what the build's "Work rules, a frame" line says with this table.
+#
+# name | word in the file name | seconds to boot | save state (0: none) | buttons to press
+#      after the boot, "code:seconds to wait" each (304 is A) | rule | the share of the frame's
+#      draws it has to leave out at the least, in percent | the scene, what the game does, and
+#      what was measured when the line was written (draws left out of draws a frame)
+#
+# A share and not a number of draws: the build's line is an average over the game's buffer
+# swaps, and a game may swap twice for every frame it draws (Super Mario 3D Land does).
+# A rule of "-" with 0 is a game no rule covers: one that draws no second eye, or one no rule
+# covers yet. It is run to see that it runs, and the check says so if a rule begins to leave
+# draws out in it. Add a line when a rule comes to cover a game, and never lower a figure to
+# make a check pass without knowing why it fell.
+kiu     | Icarus          | 45 | 1 |  | unseen work            | 40 | save state 1; the eyes in two colour buffers (61 of 131)
+xeno    | Xenoblade       | 50 | 1 |  | unseen work            | 37 | save state 1, a battle (453 of 1041)
+metroid | Samus           | 50 | 1 |  | unseen work            | 37 | save state 1 (120 of 276)
+sm3dl   | 3D Land         | 45 | 0 |  | unseen work            | 35 | title (36 of 87 a swap, 71 of 174 a drawn frame)
+nsmb2   | New Super Mario | 45 | 0 |  | unseen work            | 32 | title (54 of 140)
+ace     | Ace Combat      | 45 | 0 |  | unseen work            | 28 | title (18 of 54)
+mgs     | Metal Gear      | 60 | 1 |  | right eye's run repeats | 40 | save state 1; eyes in the same buffers, each from fills, with a third buffer for smaller images of the scene; 'unseen work' finds nearly the same (173 and 174 of 373)
+mgsopen | Metal Gear      | 45 | 0 |  | right eye's run repeats | 42 | the opening scene; smaller images are put down in the third buffer and taken up before it is cleared (243 of 488)
+mh3u    | Hunter 3        | 35 | 0 | 304:5 304:5 304:5 304:5 304:6 | scene drawn twice | 28 | the village chief; the scene twice, as in Monster Hunter 4; 'unseen work' leaves out nothing here and may not (243 of 688)
+zelda   | Link Between    | 30 | 0 | 304:5 304:5 304:5 304:5 304:5 304:5 304:5 | right eye repeats left | 26 | the opening scene; both eyes in one buffer from a clear that is drawn, the bottom screen blended over what the right eye left (43 of 138)
+mh4u    | Hunter 4        | 60 | 1 |  | scene drawn twice      | 21 | save state 1; not an eye: the scene twice a part of a pixel apart (94 of 375)
+lmdm    | Dark Moon       | 45 | 2 |  | -                      | 0  | save state 2; draws no second eye (522 draws)
+starfox | Star Fox        | 45 | 0 |  | unseen work            | 40 | its own start; two colour buffers, one depth buffer reset before each eye by a backdrop of 444 triangles (196 of 405)
+oot     | Ocarina         | 50 | 0 | 304:5 304:5 304:5 304:5 304:5 304:5 304:6 304:6 | -                      | 0  | the opening cutscene; draws no second eye: 2 transfers a frame, one a screen (124 draws)
+kirby   | Kirby           | 45 | 0 | 304:5 304:5 304:5 304:5 304:5 304:5 304:6 304:6 | -                      | 0  | the world map; one image sent to both eyes, the second transfer and a fill are left out, no draws (140 draws)
+fe      | Fire Emblem     | 45 | 0 | 304:5 304:5 304:5 304:5 304:5 304:5 304:6 304:6 | -                      | 0  | the first battle's dialogue; one image sent to both eyes, the second transfer is left out (12 draws)
+dq8     | Dragon Quest    | 45 | 0 | 304:5 304:5 304:5 304:5 304:6 304:6 304:8 304:8 | -                      | 0  | in the game, from the adventure log; draws no second eye (230-244 draws)
+woolly  | Woolly          | 45 | 0 | 304:5 304:5 304:5 304:5 304:5 304:5 304:6 304:6 | -                      | 0  | the controls screen after the title; draws no second eye (335 draws)
+lm      | Mansion (USA)   | 45 | 0 | 304:5 304:5 304:5 304:5 304:5 304:5 304:6 304:6 | -                      | 0  | the opening; draws no second eye (47 draws)
+pokemon | Pokemon         | 45 | 0 | 304:5 304:5 304:5 304:5 304:5 304:5 304:6 304:6 | -                      | 0  | the opening's talk; draws no second eye (38 draws)
+nsmb2map | New Super Mario | 45 | 0 | 304:5 304:5 304:5 304:5 304:5 304:5 304:6 | right eye repeats left | 34 | the world map; both eyes into one buffer of 256x416 through a viewport of 240x400 (120 of 300)
+oras    | Omega Ruby      | 25 | 1 |  | -                      | 0  | save state 1, inside the truck; draws one eye: one transfer a screen (67-94 draws a frame)
+rerev   | Resident Evil - Rev | 25 | 1 |  | scene drawn twice      | 30 | save state 1, the deck of the ship; the scene twice a part of a pixel apart (70 of 187)

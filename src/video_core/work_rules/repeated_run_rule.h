@@ -41,11 +41,16 @@ namespace VideoCore {
  * eyes are no repetition, or that draw only one. So a run is first followed by a hash over a few
  * registers of each draw; only where the second run had the same is a run put on record.
  *
- * Votes Redundant. Off with KeepRepeatedPass; ExplainScenePasses has it say more on why a
- * second run was no repetition.
+ * Votes Redundant. Follows nothing while work for a second eye may not be left out
+ * (FrameFacts::second_eye_rules). Off with KeepRepeatedPass; ExplainScenePasses has it say more
+ * on why a second run was no repetition.
  */
 class RepeatedRunRule final : public WorkRule {
 public:
+    /// `verify`: who checks now and then that a second run this rule would leave out makes
+    /// the image the first made (none: never checked)
+    explicit RepeatedRunRule(RuleVerify* verify_ = nullptr) : verify{verify_} {}
+
     const char* Name() const override {
         return "right eye's run repeats";
     }
@@ -88,12 +93,15 @@ private:
         PAddr end{};
         bool operator==(const Memory&) const = default;
     };
+    /// Cap on fills and draws recorded per repeated run (MGS3D runs are ~100-300 pieces).
     static constexpr u32 MAX_PIECES = 1024;
+    /// Cap on distinct touched memory ranges recorded per run to bound overlap checks.
     static constexpr std::size_t MAX_MEMORY = 24;
+    /// Cap on distinct sampled texture ranges tracked per run.
     static constexpr std::size_t MAX_SAMPLED = 256;
-    /// Frames in which the whole second run has to be the first until it is left out, at first
-    /// and at most: four times as many each time that turned out wrong
+    /// Frames in which the whole second run has to be the first until it is left out, at first.
     static constexpr u32 FRAMES_ALIKE = 4;
+    /// Maximum frames required after repeated mismatches (4x backoff per mismatch).
     static constexpr u32 MOST_FRAMES_ALIKE = 256;
     /// Frames without a repetition, after which what was learned is forgotten (a frame ends
     /// where the game's swap is taken up, which may be between the two runs)
@@ -102,18 +110,31 @@ private:
     static constexpr u32 RECORD_FOR = 128;
     /// As in RepeatedEyeRule
     static constexpr float MAX_SAME_SHIFT = 1e-6f;
+    /// Frames to hold off skipping after a verify check finds the second run produces another image.
+    static constexpr u32 HELD_AFTER_CHECK = 1800;
 
     void Begin(const Fill& fill);
     void BeginSecond();
     /// The next piece of the second run: whether it is to be left out
     bool Repeats(bool same, const std::string& difference);
     void Note(PAddr start, PAddr end);
+    void NoteInitialized(PAddr start, PAddr end);
+    [[nodiscard]] bool IsInitialized(PAddr start, PAddr end) const;
+    [[nodiscard]] bool HasFeedback() const;
     /// The memory a draw of the first run draws to and samples
-    void NoteDraw(const Pica::RegsInternal& regs);
+    void NoteDraw(DrawFacts& facts);
     bool Touches(PAddr start, PAddr end) const;
     /// The second run is none, or no longer
     void End(const char* why);
 
+    /// FrameFacts::second_eye_rules as the last frame's end had it
+    bool allowed{true};
+    /// The check (see the constructor); whether this frame's second run is carried out for
+    /// it, its first run's image kept; the frame until which nothing is left out after one
+    /// failed
+    RuleVerify* verify{};
+    bool verifying{};
+    u32 held_until{};
     Phase phase{};
     /// Nothing was drawn or filled since the last transfer
     bool fresh{true};
@@ -127,6 +148,11 @@ private:
     std::vector<Piece> first;
     u32 recorded{};
     std::vector<Memory> touched;
+    /// Buffers reset to known state by a fill or full-viewport overwrite inside the first run
+    std::vector<Memory> initialized;
+    /// Colour buffers written without prior initialization in the first run (feedback risk)
+    std::vector<Memory> uninitialized_written;
+    bool uninitialized_blended{};
     std::vector<PAddr> sampled;
     /// Bits for the addresses in `sampled`, to find most draws' textures without searching it
     std::array<u64, 16> sampled_bits{};

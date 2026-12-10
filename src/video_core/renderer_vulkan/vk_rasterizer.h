@@ -7,8 +7,10 @@
 #include <memory>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include "video_core/rasterizer_accelerated.h"
 #include "video_core/renderer_vulkan/vk_descriptor_update_queue.h"
+#include "video_core/renderer_vulkan/vk_draw_reuse_policy.h"
 #include "video_core/renderer_vulkan/vk_guest_memory.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_render_manager.h"
@@ -55,11 +57,17 @@ public:
                                   const VideoCore::DiskResourceLoadCallback& callback) override;
 
     void DrawTriangles() override;
+    void DrawTriangles(const VideoCore::DrawHints& hints) override;
     void FlushAll() override;
     void FlushRegion(PAddr addr, u32 size) override;
+    void WriteBackForCheck(PAddr addr, u32 size) override;
     void InvalidateRegion(PAddr addr, u32 size) override;
     void FlushAndInvalidateRegion(PAddr addr, u32 size) override;
     void ClearAll(bool flush) override;
+    void ResetHeuristics() override;
+    void SetFrameLiveness(VideoCore::FrameLiveness* liveness) override {
+        res_cache.SetFrameLiveness(liveness);
+    }
     void SubmitPendingWork() override;
     bool AccelerateDisplayTransfer(const Pica::DisplayTransferConfig& config) override;
     bool AccelerateTextureCopy(const Pica::DisplayTransferConfig& config) override;
@@ -67,18 +75,8 @@ public:
     bool AccelerateDisplay(const Pica::FramebufferConfig& config, PAddr framebuffer_addr,
                            u32 pixel_stride, ScreenInfo& screen_info);
     bool AccelerateDrawBatch(bool is_indexed) override;
-    void NoteDrawOverwrites(bool color, bool depth, bool depth_reset) override;
+    bool AccelerateDrawBatch(bool is_indexed, const VideoCore::DrawHints& hints) override;
     bool WantsDepthResets(bool stencil_too) const override;
-    void NoteDrawVertexColour(const std::optional<std::array<u8, 4>>& colour) override {
-        draw_vertex_colour = colour;
-    }
-    void NoteDrawVertexDepth(const std::optional<float>& depth) override {
-        draw_vertex_depth = depth;
-    }
-    void NoteDrawReadsOwnPixel(u32 units) override {
-        draw_own_pixel_units = units;
-    }
-    void NoteDrawStepsByTexels(u32 units) override;
     std::pair<PAddr, PAddr> MemoryWithPartsLeftBehind() const override {
         return runtime.PartsLeftBehind();
     }
@@ -94,13 +92,6 @@ public:
     }
     u64 DrawsNotDrawn() const override {
         return draws_not_drawn;
-    }
-    void NoteDrawTexelBounds(const VideoCore::DrawTexelBounds* bounds) override {
-        if (bounds) {
-            draw_texel_bounds = *bounds;
-        } else {
-            draw_texel_bounds.reset();
-        }
     }
     bool KeepsListResults() const override;
     bool CaptureListResult(u32 slot, const Common::Rectangle<s32>& area, bool depth) override;
@@ -130,7 +121,10 @@ private:
     /// written to, for which the shader reads the framebuffer (the framebuffer is one for that
     /// then): nothing is bound for them, and the target stays in its image.
     void SyncTextureUnits(const Framebuffer* framebuffer, const Common::Rectangle<u32>& draw_rect,
-                          bool overwrites_color, u32 own_pixel_units);
+                          bool overwrites_color, u32 own_pixel_units,
+                          const VideoCore::DrawTexelBounds* texel_bounds);
+
+    void NoteTexelSteppedUnits(u32 units);
 
     /// A bit for each texture unit of the draw whose surface has its rows from the top (an ETC1
     /// texture kept in its blocks), set by SyncTextureUnits for the fragment shader's choice
@@ -138,14 +132,10 @@ private:
     /// A bit for each texture unit of the draw that reads the colour target from the
     /// framebuffer, set by SyncTextureUnits for the fragment shader's choice
     u32 own_pixel{};
-    /// See NoteDrawReadsOwnPixel
-    u32 draw_own_pixel_units{};
     /// See TakeLeftOutDraw
     LeftOutDraw left_out_draw{};
     /// See DrawsNotDrawn
     u64 draws_not_drawn{};
-    /// See NoteDrawTexelBounds: of the draw being put together, if it said
-    std::optional<VideoCore::DrawTexelBounds> draw_texel_bounds;
     /// The images the draw samples, gathered by SyncTextureUnits for the render manager (which
     /// puts a pass aside only for draws that have nothing to do with it:
     /// RenderManager::NoteDrawReads); not known for a draw with a cube in unit 0
@@ -171,7 +161,7 @@ private:
     void UploadUniforms(bool accelerate_draw);
 
     /// Generic draw function for DrawTriangles and AccelerateDrawBatch
-    bool Draw(bool accelerate, bool is_indexed);
+    bool Draw(bool accelerate, bool is_indexed, const VideoCore::DrawHints& hints);
 
     /// In place of a draw that fills `area` of the colour target with `colour`: the render pass
     /// for `draw_rect` goes on or begins as for the draw, and clears that area
@@ -360,60 +350,10 @@ private:
     /// Set while a draw looks at its own vertex and index data, which is no read by the game
     bool reading_draw_data{false};
 
-    /// What a draw resolved to, kept by the state it was issued in: the hash of all registers
-    /// that shape a draw (ShapingHash) and the vertex shader's code. Games send, and call,
-    /// command lists that are the same from frame to frame (measured: 99% of the draws of
-    /// one game find every register as it was the time before), so most draws are issued in
-    /// a state seen before and can take what was resolved then: the choice of shaders, and
-    /// the range of their indices if those have been read in place, unwritten, since.
-    struct DrawSite {
-        bool filled{};
-        u64 shaping{};
-        u64 vs_code_hash{};
-        u64 vs_swizzle_hash{};
-        const void* shader_cache{};
-        /// Pica::PicaCore::DrawsWide
-        bool wide{};
-        Pica::Shader::UserConfig user_config{};
-        PipelineCache::ChosenShader vs;
-        PipelineCache::ChosenShader gs;
-        PipelineCache::ChosenShader fs;
-        bool has_vs{};
-        bool has_gs{};
-        bool has_fs{};
-        bool fs_depth_from_viewport{};
-        bool fs_host_scissor{};
-        bool fs_color_unused{};
-        u8 fs_rows_from_top{};
-        u8 fs_own_pixel{};
-        /// The lighting tables that held 0 and 1 throughout (low and high half) when it was chosen
-        u64 fs_flat_tables{};
-        /// The lowest and highest index of the draw, good while has_index_range is set and
-        /// InPlaceData::Generation() is index_generation
-        bool has_index_range{};
-        u32 index_min{};
-        u32 index_max{};
-        u64 index_generation{};
-    };
+    /// Direct-mapped cache of resolved draw state & descriptor reuse (vk_draw_reuse_policy.h).
     std::vector<DrawSite> draw_sites;
-    /// Of the draw being set up; null if none is kept for it
     DrawSite* site{};
-    /// Whether what `site` holds is good for this draw
     bool site_matches{};
-
-    /// What a binding of the texture descriptor set holds
-    struct TextureBinding {
-        vk::ImageView view{};
-        vk::Sampler sampler{};
-        bool operator==(const TextureBinding&) const = default;
-    };
-    /// The texture set of the draw before: what it holds, and the tick of the commands it was
-    /// taken for. A draw that asks for the same within the same commands uses it again.
-    struct LastTextureSet {
-        std::array<TextureBinding, 4> bindings{};
-        u64 tick{};
-        bool valid{};
-    };
     LastTextureSet last_texture_set;
     /// Measuring only, see Common::TraceMarkers::MeasureVertexData
     GuestDataWatch data_watch;
@@ -451,9 +391,9 @@ private:
     /// stand-in reads it (StandInUniformData)
     vk::DescriptorSet stand_in_buffer_set{};
     u32 uniform_size_aligned_stand_in{};
-    /// The rates the stand-in's parts were asked for at, a bit for each, in the shader cache
-    /// they were asked for in
-    u32 stand_in_warmed_rates{};
+    /// The (attachments, rate, wide) keys whose stand-in pipeline parts have been warmed in
+    /// the current shader cache
+    std::unordered_set<u64> stand_in_warmed;
     /// The shader cache the stand-in's pipeline parts were asked for in
     const void* stand_in_warmed_for{};
     /// For the log: draws drawn with the stand-in, draws left out because its pipeline was
@@ -465,11 +405,12 @@ private:
     /// A draw can be left out for its vertex stage too: the source of its vertex shader is still
     /// being written, or the driver is not done with that stage, which the stand-in's pipeline
     /// needs as much as the draw's own. Such a draw has its vertices shaded on the CPU for
-    /// those frames and is drawn with the pass-through vertex shader and the stand-in, as far
-    /// as this many vertices a frame go (a vertex shaded here costs the thread that draws; a new
-    /// vertex shader in the middle of a game brings a few draws, a new scene more than it is
-    /// worth holding the frame for).
-    static constexpr u32 STAND_IN_CPU_VERTICES_A_FRAME = 12000;
+    /// those frames and is drawn with the pass-through vertex shader and the stand-in, within a
+    /// per-frame CPU-time budget (8 ms, keeping fast CPUs covering cold bursts like Kirby: Planet
+    /// Robobot frames 8-17 while protecting frame pacing on slower CPUs) and a 32,000-vertex
+    /// ceiling so a single huge mesh never stalls a frame.
+    static constexpr u32 STAND_IN_CPU_VERTICES_A_FRAME = 32000;
+    static constexpr double STAND_IN_CPU_MS_A_FRAME = 8.0;
     /// Vertices shaded on the CPU that way in the frame so far, and draws since the last line of
     /// the log
     u32 stand_in_cpu_vertices{};
@@ -516,9 +457,9 @@ private:
     /// How coarsely the draw being put together is shaded if the stand-in draws it: by the
     /// scale and the samples of its target (StandInShaderId)
     u32 StandInRateOfDraw() const;
-    /// Has the parts of pipelines with the stand-in built at a rate, in the shader cache now in
-    /// use: of the plain variants, and of those for shadow maps too if asked
-    void WarmStandIn(u32 rate, bool shadow_map_variants);
+    /// Has the parts of pipelines with the stand-in built for the current target's attachments,
+    /// shading rate, and wide-screen pass-through VS, in the shader cache now in use.
+    void WarmStandIn(u32 rate, bool wide);
     /// Before a draw may be drawn with the stand-in: has WarmStandIn done where it is due, for
     /// the rate the draw would have
     void RefreshStandIn();
@@ -540,29 +481,8 @@ private:
     /// was not has left its target as it was
     bool draw_recorded{};
 
-    /// Guest render target and attachments of the previous draw, used to keep attachments bound
-    /// across consecutive draws that toggle colour or depth use (see Draw).
-    struct BoundTarget {
-        PAddr color_addr{};
-        PAddr depth_addr{};
-        u32 width{};
-        u32 height{};
-        u32 color_format{};
-        u32 depth_format{};
-        bool color{};
-        bool depth{};
-        bool valid{};
-    };
+    /// Guest render target attachment retention and redrawn-target tracking (vk_draw_reuse_policy.h).
     BoundTarget bound_target{};
-
-    /// Which targets the game draws anew all the time: one of those can go a frame without
-    /// a small draw whose pipeline is still being built, one that is drawn to once cannot.
-    /// The frames are counted by TickFrame; kept for each colour buffer are the last two it
-    /// was drawn to in.
-    struct TargetUse {
-        u64 last{};
-        u64 before{};
-    };
     std::unordered_map<PAddr, TargetUse> target_use;
     u64 frame_count{1};
     u64 target_use_frame{};
@@ -578,12 +498,6 @@ private:
                                      const Common::Rectangle<u32>& draw_rect,
                                      const VideoCore::ViewportInfo& viewport,
                                      Common::ResolutionScale res_scale);
-    /// What the draw that comes next overwrites of the area it is confined to
-    bool next_draw_overwrites_color{};
-    /// See NoteDrawVertexColour
-    std::optional<std::array<u8, 4>> draw_vertex_colour;
-    /// See NoteDrawVertexDepth
-    std::optional<float> draw_vertex_depth;
     /// The render area granularity of the device's render passes (DrawAsDepthClear), asked for
     /// once
     vk::Extent2D render_area_granularity{};
@@ -610,11 +524,7 @@ private:
     std::unique_ptr<Surface> verify_image;
     /// Reasons a list's result could not be kept that were told (a bit each)
     u32 capture_failures_told{};
-    bool next_draw_overwrites_depth{};
-    /// The draw that comes next gives every pixel of its viewport a new depth, by the pixel's
-    /// middle, and nothing else of the depth buffer there is of use (NoteDrawOverwrites)
-    bool next_draw_resets_depth{};
-    /// That such a draw came was written to the log
+    /// That a backdrop depth-reset draw came was written to the log
     bool depth_reset_told{};
     /// The frame a draw last tested the stencil in, 0 for none yet. A game that does not test
     /// it has no use for what the stencil bits of its depth buffer hold.

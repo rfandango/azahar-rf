@@ -678,9 +678,7 @@ void FragmentModule::WriteLighting() {
         const std::string light_src = fmt::format("light_src[{}]", light_config.num.Value());
 
         // Compute light vector (directional or positional)
-        const bool legacy_shaders =
-            (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyStageRounding) != 0;
-        if (light_config.directional && !legacy_shaders) {
+        if (light_config.directional) {
             // The direction to a directional light and its distance are the same for every
             // fragment, and come worked out
             out += fmt::format("light_vector = {}.position;\n", light_src);

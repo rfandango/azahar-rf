@@ -2,6 +2,7 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include "common/checked.h"
 #include "common/hitch_tracker.h"
 #include "common/microprofile.h"
 #include "common/settings.h"
@@ -120,13 +121,9 @@ PresentWindow::PresentWindow(Frontend::EmuWindow& emu_window_, const Instance& i
           CanBlitToSwapchain(instance.GetPhysicalDevice(), swapchain.GetSurfaceFormat().format)},
       use_present_thread{Settings::values.async_presentation.GetValue()},
       is_main_window{!emu_window.isSecondary()},
-      legacy_present_mode{
-          (Common::TraceMarkers::Experiments() & Common::TraceMarkers::LegacyPresentMode) != 0},
       last_render_surface{emu_window.GetWindowInfo().render_surface}, copy_meter{instance} {
 #ifdef ANDROID
-    draws_into_swapchain =
-        use_present_thread &&
-        (Common::TraceMarkers::Experiments4() & Common::TraceMarkers::LegacyPresentCopy) == 0;
+    draws_into_swapchain = use_present_thread;
 #endif
     UpdateDisplay();
     if (draws_into_swapchain) {
@@ -386,8 +383,7 @@ Frame* PresentWindow::GetRenderFrame() {
         std::unique_lock lock{queue_mutex};
         const u32 experiments = Common::TraceMarkers::Experiments4();
         // (Once one frame has its image coming, those after it queue up behind it)
-        const bool late = (experiments & Common::TraceMarkers::LegacyImageWait) == 0 &&
-                          !surface_lost && image_shape.valid &&
+        const bool late = !surface_lost && image_shape.valid &&
                           (free_queue.empty() || late_unbound != 0 ||
                            (experiments & Common::TraceMarkers::AlwaysLateImage) != 0);
         if (late) {
@@ -650,6 +646,7 @@ void PresentWindow::WaitPresent() {
 
 void PresentWindow::PresentThread(std::stop_token token) {
     Common::SetCurrentThreadName("VulkanPresent");
+    Common::Checked::SetRole(Common::Checked::Role::Present);
     while (!token.stop_requested()) {
         std::unique_lock lock{queue_mutex};
 
@@ -680,6 +677,7 @@ void PresentWindow::PresentThread(std::stop_token token) {
 
 void PresentWindow::DirectPresentThread(std::stop_token token) {
     Common::SetCurrentThreadName("VulkanPresent");
+    Common::Checked::SetRole(Common::Checked::Role::Present);
     // While the display has none to spare it is asked again a little later, and not waited for: a frame
     // that gets ready meanwhile is to be shown at once. Held up here it would come to the display
     // together with the one after it, which then takes its place.
@@ -748,10 +746,7 @@ void PresentWindow::DirectPresentThread(std::stop_token token) {
 }
 
 bool PresentWindow::IsOutdated() {
-    const bool legacy_mode =
-        (Common::TraceMarkers::Experiments() & Common::TraceMarkers::LegacyPresentMode) != 0;
-    return std::exchange(legacy_present_mode, legacy_mode) != legacy_mode ||
-           swapchain.IsOutputOutdated();
+    return swapchain.IsOutputOutdated();
 }
 
 bool PresentWindow::AcquireAhead(std::chrono::nanoseconds patience, std::stop_token token) {
@@ -920,12 +915,6 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
         UpdateDisplay();
     };
 
-    const bool legacy_mode =
-        (Common::TraceMarkers::Experiments() & Common::TraceMarkers::LegacyPresentMode) != 0;
-    if (legacy_mode != legacy_present_mode) [[unlikely]] {
-        legacy_present_mode = legacy_mode;
-        recreate_swapchain(false);
-    }
 #ifdef ANDROID
     if (swapchain.IsOutputOutdated()) [[unlikely]] {
         recreate_swapchain(false);
@@ -1060,9 +1049,7 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
     // Handing the image to the display blocks until the display has taken the one before it,
     // which with a busy GPU is most of the time. On a queue of its own that holds up nobody:
     // the render thread goes on submitting the next frame meanwhile.
-    const bool own_queue =
-        instance.HasSeparatePresentQueue() &&
-        (Common::TraceMarkers::Experiments() & Common::TraceMarkers::LegacyFrameHandoff) == 0;
+    const bool own_queue = instance.HasSeparatePresentQueue();
     {
         std::unique_lock submit_lock{scheduler.submit_mutex, std::defer_lock};
         std::unique_lock surface_lock{recreate_surface_mutex, std::defer_lock};

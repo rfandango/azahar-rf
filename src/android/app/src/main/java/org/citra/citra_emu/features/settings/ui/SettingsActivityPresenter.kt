@@ -13,6 +13,7 @@ import org.citra.citra_emu.features.settings.model.BooleanSetting
 import org.citra.citra_emu.features.settings.model.CitraSettings
 import org.citra.citra_emu.features.settings.model.SettingsViewModel
 import org.citra.citra_emu.features.settings.utils.SettingsFile
+import org.citra.citra_emu.utils.BundledMods
 import org.citra.citra_emu.utils.DirectoryInitialization
 import org.citra.citra_emu.utils.FileUtil
 import org.citra.citra_emu.utils.Log
@@ -111,6 +112,7 @@ class SettingsActivityPresenter(
         if (finishing && shouldSave) {
             Log.debug("[SettingsActivity] Settings activity stopping. Saving settings to INI...")
             if (editingSettings.isPerApp()) {
+                BundledMods.syncWideMod(CitraApplication.appContext, editingSettings)
                 SettingsFile.saveCustomFile(editingSettings, activityView)
             } else {
                 SettingsFile.saveGlobalFile(editingSettings, activityView)

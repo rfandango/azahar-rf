@@ -40,7 +40,6 @@ import org.citra.citra_emu.features.input.GamepadEventHandler
 import org.citra.citra_emu.features.input.GamepadHelper
 import org.citra.citra_emu.features.settings.model.BooleanSetting
 import org.citra.citra_emu.features.settings.model.CitraSettings
-import org.citra.citra_emu.features.settings.model.GraphicsAPI
 import org.citra.citra_emu.features.settings.model.IntSetting
 import org.citra.citra_emu.features.settings.model.StringSetting
 import org.citra.citra_emu.features.settings.model.TextureFilter
@@ -182,6 +181,12 @@ class EmulationActivity : AppCompatActivity() {
         if (launchUri != null && launchUri != Uri.EMPTY &&
             launchUri == GameHelper.getLaunchUri(this.intent)
         ) {
+            val requestedSlot = intent.getIntExtra("loadStateSlot", -1)
+            if (requestedSlot >= 0) {
+                Log.info("[EmulationActivity] Loading save state slot $requestedSlot on running game")
+                NativeLibrary.loadState(requestedSlot)
+                return
+            }
             Log.info("[EmulationActivity] Ignoring relaunch of the running game")
             return
         }
@@ -250,23 +255,15 @@ class EmulationActivity : AppCompatActivity() {
             }
         }
 
-        if (CitraSettings.activeSettings.get(IntSetting.GRAPHICS_API) == GraphicsAPI.VULKAN.int &&
-            CitraSettings.activeSettings.get(IntSetting.TEXTURE_FILTER) == TextureFilter.ANIME4K.int
+        if (CitraSettings.activeSettings.get(IntSetting.TEXTURE_FILTER) ==
+            TextureFilter.ANIME4K.int
         ) {
-            if (CitraSettings.activeSettings.hasOverride(IntSetting.GRAPHICS_API)) {
-                // in this case vulkan is a per-app override, so update the per-app setting
-                // which will happen because the settings context is per-app at this point.
-                CitraSettings.activeSettings.setBySettingsContext(
-                    IntSetting.TEXTURE_FILTER,
-                    TextureFilter.NOFILTER.int
-                )
-            } else {
-                // otherwise write global if texture filter is global, override if override
-                CitraSettings.activeSettings.setByCurrentState(
-                    IntSetting.TEXTURE_FILTER,
-                    TextureFilter.NOFILTER.int
-                )
-            }
+            // The renderer has no such filter. Written as a global setting if the texture
+            // filter is one, as this game's own if it is that.
+            CitraSettings.activeSettings.setByCurrentState(
+                IntSetting.TEXTURE_FILTER,
+                TextureFilter.NOFILTER.int
+            )
             SettingsFile.saveSetting(IntSetting.TEXTURE_FILTER, CitraSettings.activeSettings)
             NativeLibrary.reloadSettings()
             showAnime4kDialog()

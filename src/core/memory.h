@@ -169,7 +169,7 @@ struct PageTable {
 
     private:
         void NoteChange(std::size_t idx);
-        void ApplyToView(std::size_t first, std::size_t count);
+        void ApplyToView(std::size_t first, std::size_t count, bool skip_unmap = false);
         /// The view's content for these pages, in runs: map(offset, backing_offset, length,
         /// writable) and unmap(offset, length)
         template <typename MapFn, typename UnmapFn>
@@ -230,7 +230,9 @@ private:
         }
         if (Archive::is_loading::value) {
             pointers.read_only.clear();
-            pointers.ApplyToView(0, PAGE_TABLE_NUM_ENTRIES);
+            // Fresh PageTable's AddressSpaceView is already PROT_NONE across the entire 4 GiB
+            // range, so only map populated runs instead of unmapping empty gaps.
+            pointers.ApplyToView(0, PAGE_TABLE_NUM_ENTRIES, true);
         }
     }
     friend class boost::serialization::access;
@@ -924,6 +926,13 @@ public:
     /// Volatile pages left uncopied because no draw of their list read them, and reads by
     /// the decoder of such a page without a copy, since this was last asked
     std::pair<u64, u64> TakeNarrowFigures();
+    /// Pages the decoder read for the first time since this was last asked, by GpuReference.
+    /// What pending commands read is held for them from the decoder's first read of a page on
+    /// (a transfer's source and a called list from the hand-over itself): the first read is
+    /// of whatever the game has there by then. Where a scene is new that is every page of
+    /// it; in steady play it is none, and a count that stays above zero there is a place
+    /// where a game can show torn data.
+    std::array<u32, 5> TakeFirstReadFigures();
     /// A write went to a page the decoder reads from while the decoder has work: the page is
     /// to be copied at hand-overs from now on, and stays armed until what is queued is done
     void WantVolatile(PAddr addr, u32 size);
@@ -989,6 +998,15 @@ public:
     /// the decoder idle: before the emulated system's state is written out, page tables and
     /// all.
     void DisarmAll();
+
+    /// Resets page tables, markers, cell/guard state, and late writes in place while keeping
+    /// the shared host backing (FCRAM/VRAM/N3DS/DSP) alive for fast save-state loads.
+    void ResetForStateLoad();
+
+    /// Announces a host-side write to a physical FCRAM/VRAM range before raw backing memory is
+    /// modified (e.g. kernel allocation zeroing, AAC PCM writeback, Luma physical alias).
+    /// Zero-cost fast path when no page in the range carries a rasterizer or GPU-guard mark.
+    void InvalidatePhysicalRegion(PAddr addr, u32 size);
 
     /// For a rasterizer-accessible PAddr, gets a list of all possible VAddr
     std::vector<VAddr> PhysicalToVirtualAddressForRasterizer(PAddr addr);

@@ -21,6 +21,7 @@
 #include "core/hle/result.h"
 #include "core/hle/service/gsp/gsp_gpu.h"
 #include "core/memory.h"
+#include "core/memory/guest_write.h"
 #include "video_core/frame_liveness.h"
 #include "video_core/gpu.h"
 #include "video_core/gpu_debugger.h"
@@ -980,16 +981,21 @@ void GSP_GPU::ImportDisplayCaptureInfo(Kernel::HLERequestContext& ctx) {
 
 static void CopyFrameBuffer(Core::System& system, VAddr dst, VAddr src, u32 dst_stride,
                             u32 src_stride, u32 lines) {
-    auto* dst_ptr = system.Memory().GetPointer(dst);
     const auto* src_ptr = system.Memory().GetPointer(src);
-
-    if (!dst_ptr || !src_ptr) {
+    if (!src_ptr) {
         LOG_WARNING(Service_GSP,
                     "Could not resolve pointers for framebuffer capture, skipping screen.");
         return;
     }
-
     system.Memory().RasterizerFlushVirtualRegion(src, src_stride * lines, Memory::FlushMode::Flush);
+
+    Memory::GuestWrite dst_write{system.Memory(), dst, dst_stride * lines};
+    auto* dst_ptr = dst_write.Data();
+    if (!dst_ptr) {
+        LOG_WARNING(Service_GSP,
+                    "Could not resolve pointers for framebuffer capture, skipping screen.");
+        return;
+    }
 
     const u32 copy_bytes_per_line = std::min(src_stride, dst_stride);
     for (u32 y = 0; y < lines; ++y) {
@@ -997,14 +1003,11 @@ static void CopyFrameBuffer(Core::System& system, VAddr dst, VAddr src, u32 dst_
         src_ptr += src_stride;
         dst_ptr += dst_stride;
     }
-
-    system.Memory().RasterizerFlushVirtualRegion(dst, dst_stride * lines,
-                                                 Memory::FlushMode::Invalidate);
 }
 
 static void ClearFramebuffer(Core::System& system, VAddr dst, u32 dst_stride, u32 lines) {
-    auto* dst_ptr = system.Memory().GetPointer(dst);
-
+    Memory::GuestWrite dst_write{system.Memory(), dst, dst_stride * lines};
+    auto* dst_ptr = dst_write.Data();
     if (!dst_ptr) {
         LOG_WARNING(Service_GSP,
                     "Could not resolve pointers for framebuffer clear, skipping screen.");
@@ -1016,9 +1019,6 @@ static void ClearFramebuffer(Core::System& system, VAddr dst, u32 dst_stride, u3
         std::memset(dst_ptr, 0, set_bytes_per_line);
         dst_ptr += dst_stride;
     }
-
-    system.Memory().RasterizerFlushVirtualRegion(dst, dst_stride * lines,
-                                                 Memory::FlushMode::Invalidate);
 }
 
 void GSP_GPU::SaveVramSysArea(Kernel::HLERequestContext& ctx) {
@@ -1554,12 +1554,10 @@ void VramBackupHandler::RestoreVRAMBank(size_t bank_id) {
     ASSERT(bank_id < BANK_COUNT);
 
     VAddr bank_vaddr = Memory::VRAM_VADDR + bank_id * VRAM_BACKUP_BANK_SIZE;
-
-    u8* data = system.Memory().GetPointer(bank_vaddr);
-    memcpy(data, vram_backup[bank_id].data(), VRAM_BACKUP_BANK_SIZE);
-
-    system.Memory().RasterizerFlushVirtualRegion(bank_vaddr, VRAM_BACKUP_BANK_SIZE,
-                                                 Memory::FlushMode::Invalidate);
+    Memory::GuestWrite write{system.Memory(), bank_vaddr, VRAM_BACKUP_BANK_SIZE};
+    if (write) {
+        memcpy(write.Data(), vram_backup[bank_id].data(), VRAM_BACKUP_BANK_SIZE);
+    }
 }
 } // namespace Service::GSP
 

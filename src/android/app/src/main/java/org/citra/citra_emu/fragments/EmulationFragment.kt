@@ -73,7 +73,6 @@ import org.citra.citra_emu.display.SecondaryDisplayLayout
 import org.citra.citra_emu.features.input.Hotkey
 import org.citra.citra_emu.features.settings.model.BooleanSetting
 import org.citra.citra_emu.features.settings.model.CitraSettings
-import org.citra.citra_emu.features.settings.model.GraphicsAPI
 import org.citra.citra_emu.features.settings.model.IntSetting
 import org.citra.citra_emu.features.settings.ui.SettingsActivity
 import org.citra.citra_emu.features.settings.utils.SettingsFile
@@ -118,6 +117,8 @@ class EmulationFragment :
 
     // Only used if a game is passed through intent on google play variant
     private var gameFd: Int? = null
+
+    private var pendingStartupLoadNotice: Boolean = false
 
     override fun onAttach(context: Context) {
         super.onAttach(context)
@@ -166,7 +167,13 @@ class EmulationFragment :
 
         // So this fragment doesn't restart on configuration changes; i.e. rotation.
         retainInstance = true
-        emulationState = EmulationState(launchPath)
+        val initialLoadStateSlot = if (args.loadStateSlot >= 0) {
+            args.loadStateSlot
+        } else {
+            requireActivity().intent.getIntExtra("loadStateSlot", -1)
+        }
+        pendingStartupLoadNotice = initialLoadStateSlot >= 0
+        emulationState = EmulationState(launchPath, initialLoadStateSlot)
         screenAdjustmentUtil =
             ScreenAdjustmentUtil(
                 requireContext(),
@@ -204,6 +211,10 @@ class EmulationFragment :
         super.onViewCreated(view, savedInstanceState)
         if (requireActivity().isFinishing) {
             return
+        }
+        if (pendingStartupLoadNotice) {
+            pendingStartupLoadNotice = false
+            scheduleBundledModNoticeCheck()
         }
         binding.surfaceEmulation.holder.addCallback(this)
         binding.doneControlConfig.setOnClickListener {
@@ -279,9 +290,6 @@ class EmulationFragment :
                 requireContext().theme
             )
         }
-
-        binding.inGameMenu.menu.findItem(R.id.menu_screen_upscaling).isVisible =
-            activeSettings.get(IntSetting.GRAPHICS_API) == GraphicsAPI.VULKAN.int
 
         binding.inGameMenu.getHeaderView(0).apply {
             val titleView = findViewById<TextView>(R.id.text_game_title)
@@ -714,8 +722,7 @@ class EmulationFragment :
      * (a state of another version of the game, or one without the memory the mod needs): the
      * load happens on the emulation thread, so the notice is looked for once it is likely done
      */
-    private fun loadStateAndTell(slot: Int) {
-        NativeLibrary.loadState(slot)
+    private fun scheduleBundledModNoticeCheck() {
         for (delay in longArrayOf(3000L, 8000L)) {
             binding.root.postDelayed({
                 if (!isAdded) {
@@ -727,6 +734,11 @@ class EmulationFragment :
                 }
             }, delay)
         }
+    }
+
+    private fun loadStateAndTell(slot: Int) {
+        NativeLibrary.loadState(slot)
+        scheduleBundledModNoticeCheck()
     }
 
     private fun showLoadStateSubmenu() {
@@ -1842,7 +1854,10 @@ class EmulationFragment :
         ViewCompat.setOnApplyWindowInsetsListener(binding.inGameMenu, applyCutoutInsets)
     }
 
-    private class EmulationState(private val gamePath: String) {
+    private class EmulationState(
+        private val gamePath: String,
+        private var startupLoadStateSlot: Int = -1
+    ) {
         private var state: State
         private var surface: Surface? = null
 
@@ -1958,8 +1973,11 @@ class EmulationFragment :
             when (state) {
                 State.STOPPED -> {
                     TurboHelper.setTurboEnabled(false, false)
+                    val slotToLoad = startupLoadStateSlot
+                    startupLoadStateSlot = -1
                     Thread({
                         Log.debug("[EmulationFragment] Starting emulation thread.")
+                        NativeLibrary.setStartupLoadStateSlot(slotToLoad)
                         NativeLibrary.run(gamePath)
                     }, "NativeEmulation").start()
                 }

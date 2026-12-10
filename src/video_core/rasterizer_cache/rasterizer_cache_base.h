@@ -15,6 +15,9 @@
 #include <boost/icl/interval_map.hpp>
 #include <tsl/robin_map.h>
 
+#include "video_core/heuristics/downscaled_target_policy.h"
+#include "video_core/heuristics/late_readback_policy.h"
+#include "video_core/heuristics/scale_policy.h"
 #include "video_core/rasterizer_cache/framebuffer_base.h"
 #include "video_core/rasterizer_cache/node_pool.h"
 #include "video_core/rasterizer_cache/sampler_params.h"
@@ -42,6 +45,8 @@ enum class TextureFilter : u32;
 }
 
 namespace VideoCore {
+
+class FrameLiveness;
 
 enum class ScaleMatch {
     Exact,   ///< Only accept same res scale
@@ -187,6 +192,11 @@ public:
     /// through the GPU yet must not find it changed.
     void SetGuestWriteCallback(std::function<void(PAddr, u32)> callback) {
         on_guest_write = std::move(callback);
+    }
+
+    /// Binds the active FrameLiveness instance so FlushRegion reports guest reads without globals.
+    void SetFrameLiveness(FrameLiveness* liveness) noexcept {
+        frame_liveness = liveness;
     }
 
     /// Whether the host GPU holds anything newer than the emulated memory in the stretch
@@ -346,6 +356,7 @@ private:
     SurfaceMap dirty_regions;
     PageMap cached_pages;
     std::function<void(PAddr, u32)> on_guest_write;
+    FrameLiveness* frame_liveness{};
 
     /// What GetFramebufferSurfaces was asked for and found the last time. A game draws many
     /// times into one target, and finding the target was 4% of the emulation thread in one
@@ -400,23 +411,16 @@ private:
     /// One bit a page of the emulated memory, by its physical address: readable, see NoteCpuRead
     std::vector<u64> readable_pages;
     u32 readable_count{};
-    /// A small render target and how the game reads it back, see NoteReadbackForGame
-    struct LateReadback {
-        PAddr addr{};
-        u32 size{};
-        /// The frame it was last read back in for the game, and frames in a row it was
-        u64 last_read_frame{};
-        u32 streak{};
-        /// Given to the game late from here on
-        bool late{};
-        /// A copy is on its way: the tick it was recorded under, where it lands, what of
+    /// Runtime staging state for a promoted late-readback slot (indexed by LateReadbackPolicy).
+    struct LateReadbackState {
         bool pending{};
         u64 pending_tick{};
         StagingData staging{};
         SurfaceParams info{};
         bool convert{};
     };
-    std::vector<LateReadback> late_readbacks;
+    LateReadbackPolicy late_readback_policy;
+    std::array<LateReadbackState, LateReadbackPolicy::Thresholds::MAX_ENTRIES> late_readback_states;
     u64 late_frame{};
     /// For the log, see CreateSurface
     u32 taken_over{};
@@ -432,169 +436,24 @@ private:
     Common::ResolutionScale bottom_scale_factor;
     const Pica::FramebufferConfig* screen_buffers{};
     /// A use of a render target: a colour buffer drawn to in one area. Games draw both
-    /// screens into one buffer in turn and copy each out to its display buffer, so a scale of
-    /// its own for the bottom screen cannot go by the buffer: it goes by the use, and which
-    /// screen a use is for is learnt from where its picture ends up. A display transfer or
-    /// texture copy into a screen's display buffer marks every use that was drawn to since its
-    /// picture was last copied out and whose rows lie in what the copy reads. Only a use
-    /// marked for the bottom screen and not for the top is rendered at the bottom screen's
-    /// scale; one that is marked for both, or not marked (a shadow map, what a texture is
-    /// rendered into), keeps the top screen's.
-    struct TargetUse {
-        PAddr color_addr{};
-        u32 width{};
-        u32 height{};
-        u32 color_format{};
-        /// Where its draws can write: their viewport, cut down by a scissor that keeps what is
-        /// inside it (DrawnArea)
-        Common::Rectangle<s32> area{};
-        /// The memory of the colour buffer that area takes up
-        SurfaceInterval rows{};
-        /// Drawn to since its picture was last copied out
-        bool pending{};
-        /// When (use_frame) it was last drawn to, and last marked for each screen (0: never)
-        u64 used{};
-        std::array<u64, 2> marked{};
-        /// For the log: draws since the last report
-        u32 draws{};
-        /// What the buffer's picture had last been copied to when the draws of this use came:
-        /// 0 the top screen, 1 the bottom screen, -1 neither yet. A game can draw both screens
-        /// into one buffer in one area, one after the other (clear, the top screen's
-        /// draws, copy, clear, the bottom screen's draws, copy: Hyrule Warriors Legends), and
-        /// then the area tells nothing: what is drawn after the copy to one screen is the
-        /// other's picture, and it is a use of its own.
-        int after{-1};
-        /// The count of target lookups (use_draws) at its last draw: of the uses a copy reads,
-        /// the one drawn to last made the picture
-        u64 drawn{};
-    };
-    /// A mark holds for so many frames after the last copy that set it, a use is forgotten so
-    /// many frames after its last draw
-    static constexpr u64 TARGET_USE_MARK_FRAMES = 30;
-    static constexpr u64 TARGET_USE_KEPT_FRAMES = 600;
-    static constexpr std::size_t MOST_TARGET_USES = 32;
-    std::vector<TargetUse> target_uses;
-    std::size_t last_target_use{};
-    u64 use_frame{1};
-    u64 use_draws{};
-    /// The screen each colour buffer's picture was last copied to (TargetUse::after), by the
-    /// buffer's address
-    struct BufferOut {
-        PAddr addr{};
-        int screen{-1};
-        u64 frame{};
-    };
-    std::array<BufferOut, 16> buffer_outs{};
-    /// For the log: host pixels brought from an image of one scale into an image of another,
-    /// and pictures copied into the bottom screen's display buffer, since the last report
-    u64 pixels_between_scales{};
-    u32 bottom_copies{};
-    /// and render targets that could not take another format's bits from an image of the other
-    /// screen's scale (ValidateByReinterpretation)
-    u32 reinterprets_between_scales{};
-    /// Whether the two screens have different scales, so that anything here is to be done
-    bool ScreensDiffer() const;
-    /// Where a draw with the registers as they are now can write in its colour buffer: the
-    /// viewport, cut down by a scissor that keeps what is inside it. A game can draw into the
-    /// bottom screen's rows of a buffer through a viewport of the top screen's size and keep
-    /// the draw there by the scissor (Super Mario 3D Land's stored item, a model drawn into the
-    /// bottom screen's picture): by its viewport alone that draw is a use of the top screen's.
+    /// Per-screen target scale policy (heuristics/scale_policy.h, Phase 2 C-4).
+    using TargetUse = ScalePolicy::TargetUse;
+    ScalePolicy scale_policy;
+    bool ScreensDiffer() const {
+        return ScalePolicy::ScreensDiffer(resolution_scale_factor, bottom_scale_factor);
+    }
     Common::Rectangle<s32> DrawnArea() const;
-    /// The use of the target the registers name now, entered if it is new; counted as drawn to
     TargetUse& NoteTargetUse();
-    /// The scale a use is rendered at
-    Common::ResolutionScale ScaleOf(const TargetUse& use) const;
-    /// The display buffers the registers have named for each screen of late. A game shows a
-    /// screen from two or three buffers in turn and names one only as it is shown, a frame
-    /// after the picture was copied into it: at the time of the copy the registers hold the
-    /// buffers shown before it. (The Legend of Zelda: A Link Between Worlds turns three for
-    /// each screen: no copy went into a buffer the registers named, and no use of a target was
-    /// ever told its screen.)
-    struct ShownBuffer {
-        PAddr addr{};
-        u32 bytes{};
-        u32 screen{};
-        /// When (use_frame) the registers last named it (0: never)
-        u64 seen{};
-    };
-    /// A buffer counts as a screen's for so many frames after the registers last named it
-    static constexpr u64 SHOWN_BUFFER_FRAMES = 600;
-    std::array<ShownBuffer, 16> shown_buffers{};
-    /// Enters the buffers the registers name now
-    void NoteScreenBuffers();
-    /// Which screen's display buffer `addr` lies in: 0 the top screen's, 1 the bottom
-    /// screen's, -1 none
-    int ScreenOfBuffer(PAddr addr);
-    /// A picture was copied out of `source` into a display buffer of `screen`
-    void NoteCopiedOut(const SurfaceInterval& source, int screen);
-    /// A line for the log of the uses seen and what they are rendered at
-    void ReportTargetUses();
+    Common::ResolutionScale ScaleOf(const TargetUse& use) const {
+        return scale_policy.ScaleOf(use, resolution_scale_factor, bottom_scale_factor);
+    }
+    int ScreenOfBuffer(const SurfaceInterval& dest) {
+        return scale_policy.ScreenOfBuffer(dest, screen_buffers);
+    }
+    void NoteCopiedOut(const SurfaceInterval& source, int screen) {
+        scale_policy.NoteCopiedOut(source, screen);
+    }
 
-    /// What the guest has shrunk to half size with a display transfer: a render target, or the
-    /// rows of one that the transfer read (a game can draw both screens into one buffer, each
-    /// through its own viewport, and into a buffer wider than what it shows)
-    struct DownscaledTarget {
-        // What the transfer read
-        SurfaceParams rows;
-        // The scale the target is rendered at, until its uses say otherwise
-        bool half_x;
-        bool half_y;
-        // What has been done with the target since it was last drawn to
-        bool shrunk_x;
-        bool shrunk_xy;
-        bool used_at_full_size;
-
-        // What became of the pictures drawn through each viewport. A game can draw both
-        // screens into one buffer, each through its own viewport, and shrink only one of them:
-        // Majora's Mask 3D draws its top screen through 480x400 and shrinks it, then its bottom
-        // screen through 240x320 into the same rows and shows that as it is. What was done with
-        // the buffer last is then what was done with the other screen's picture.
-        struct ViewportOutcome {
-            Common::Rectangle<u32> viewport;
-            bool half_x;
-            bool half_y;
-        };
-        static constexpr std::size_t MAX_VIEWPORTS = 4;
-        // The viewports drawn through since the target was last used
-        std::array<Common::Rectangle<u32>, MAX_VIEWPORTS> drawn{};
-        std::size_t drawn_count = 0;
-        // The last outcome of each, the oldest given up first
-        std::array<ViewportOutcome, MAX_VIEWPORTS> outcomes{};
-        std::size_t outcome_count = 0;
-
-        void NoteDrawn(const Common::Rectangle<u32>& viewport) {
-            for (std::size_t i = 0; i < drawn_count; i++) {
-                if (drawn[i] == viewport) {
-                    return;
-                }
-            }
-            if (drawn_count < MAX_VIEWPORTS) {
-                drawn[drawn_count++] = viewport;
-            }
-        }
-        void NoteOutcome(const Common::Rectangle<u32>& viewport, bool x, bool y) {
-            std::size_t i = 0;
-            while (i < outcome_count && outcomes[i].viewport != viewport) {
-                i++;
-            }
-            if (i == MAX_VIEWPORTS) {
-                std::shift_left(outcomes.begin(), outcomes.end(), 1);
-                i = MAX_VIEWPORTS - 1;
-            } else if (i == outcome_count) {
-                outcome_count++;
-            }
-            outcomes[i] = ViewportOutcome{viewport, x, y};
-        }
-        const ViewportOutcome* OutcomeOf(const Common::Rectangle<u32>& viewport) const {
-            for (std::size_t i = 0; i < outcome_count; i++) {
-                if (outcomes[i].viewport == viewport) {
-                    return &outcomes[i];
-                }
-            }
-            return nullptr;
-        }
-    };
-    DownscaledTarget* FindDownscaledTarget(const SurfaceParams& rows);
     /// Remembers how the source of a display transfer was scaled
     void NoteDisplayTransferSource(const SurfaceParams& src_params, bool half_x, bool half_y);
     /// Remembers that the contents of a surface were used in a way that shows them at full size
@@ -604,7 +463,8 @@ private:
     void ApplyDownscaledTargetScale(SurfaceParams& color_params, SurfaceParams& depth_params,
                                     const Common::Rectangle<u32>& viewport);
 
-    std::vector<DownscaledTarget> downscaled_targets;
+    /// Isolated half-scale target policy (heuristics/downscaled_target_policy.h).
+    DownscaledTargetPolicy downscaled_target_policy;
 
     /// For how many VBlanks what is remembered of a buffer's other uses counts
     static constexpr u64 BUFFER_MEMORY_VBLANKS = 8;

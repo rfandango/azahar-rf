@@ -413,6 +413,9 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
         Common::Hitches::NoteGuestSlice(
             static_cast<u32>(current_core_to_execute->GetID()), thread == nullptr, thread_id,
             thread_priority, current_core_to_execute->GetTimer().GetTicks() - start_ticks);
+        if (status != ResultStatus::Success) {
+            return status;
+        }
         Reschedule();
     } else {
         // Now all cores are at the same global time. So we will run them one after the other
@@ -514,6 +517,9 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
 #endif
             Common::Hitches::NoteGuestSlice(static_cast<u32>(cpu_core->GetID()), thread == nullptr,
                                             thread_id, thread_priority, max_slice);
+            if (status != ResultStatus::Success) {
+                break;
+            }
             Reschedule();
         }
     }
@@ -780,9 +786,6 @@ PerfStats::Results System::GetLastPerfStats() {
 }
 
 double System::GetStableFrameTimeScale() {
-    if (Common::TraceMarkers::Experiments() & Common::TraceMarkers::LegacyAudioOutput) {
-        return perf_stats->GetStableFrameTimeScale();
-    }
     // From the speed over the last second or so rather than the length of the last two frames,
     // which swings with every frame a game does more of its work in.
     //
@@ -849,22 +852,27 @@ void System::LoadAMTitles() {
 System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
                                   Frontend::EmuWindow* secondary_window,
                                   Kernel::MemoryMode memory_mode, u32 num_cores) {
-    // Notification for system initialization (either boot or savestate).
-    if (on_init_callback) {
+    const bool reusing_hw = memory && timing && gpu && dsp_core && custom_tex_manager;
+    // Notification for system initialization (only when GPU/surface recreation will happen).
+    if (!reusing_hw && on_init_callback) {
         on_init_callback(true);
     }
     SCOPE_EXIT({
-        if (on_init_callback) {
+        if (!reusing_hw && on_init_callback) {
             on_init_callback(false);
         }
     });
 
     LOG_DEBUG(HW_Memory, "initialized OK");
 
-    memory = std::make_unique<Memory::MemorySystem>(*this);
-
-    timing = std::make_unique<Timing>(num_cores, Settings::values.cpu_clock_percentage.GetValue(),
-                                      movie.GetOverrideBaseTicks());
+    if (reusing_hw) {
+        timing->Reset(num_cores, Settings::values.cpu_clock_percentage.GetValue(),
+                      movie.GetOverrideBaseTicks());
+    } else {
+        memory = std::make_unique<Memory::MemorySystem>(*this);
+        timing = std::make_unique<Timing>(num_cores, Settings::values.cpu_clock_percentage.GetValue(),
+                                          movie.GetOverrideBaseTicks());
+    }
 
     kernel = std::make_unique<Kernel::KernelSystem>(
         *memory, *timing, [this] { PrepareReschedule(); }, memory_mode, num_cores,
@@ -891,9 +899,7 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
         }
         const bool translate_ahead =
             keep_code && memory->UsesHostMmu() &&
-            (Common::TraceMarkers::Experiments4() &
-             (Common::TraceMarkers::LegacyTranslation |
-              Common::TraceMarkers::NoAheadTranslation)) == 0;
+            (Common::TraceMarkers::Experiments4() & Common::TraceMarkers::NoAheadTranslation) == 0;
         if (!translate_ahead) {
             ahead_translation.reset();
         } else if (!ahead_translation || ahead_translation->GetProgramId() != program_id) {
@@ -951,7 +957,9 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
     kernel->SetRunningCPU(cpu_cores[0].get());
 
     const auto audio_emulation = Settings::values.audio_emulation.GetValue();
-    if (audio_emulation == Settings::AudioEmulation::HLE) {
+    if (reusing_hw) {
+        static_cast<AudioCore::DspHle*>(dsp_core.get())->RebindTiming();
+    } else if (audio_emulation == Settings::AudioEmulation::HLE) {
         dsp_core = std::make_unique<AudioCore::DspHle>(*this);
     } else {
         const bool multithread = audio_emulation == Settings::AudioEmulation::LLEMultithreaded;
@@ -962,13 +970,18 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
                       Settings::values.output_device.GetValue());
     dsp_core->EnableStretching(Settings::values.enable_audio_stretching.GetValue());
 
+    const bool loading_state = save_state_status == SaveStateStatus::LOADING;
     service_manager = std::make_unique<Service::SM::ServiceManager>(*this);
-    archive_manager = std::make_unique<Service::FS::ArchiveManager>(*this);
+    archive_manager = std::make_unique<Service::FS::ArchiveManager>(*this, !loading_state);
 
     u64 loading_title_id = 0;
     app_loader->ReadProgramId(loading_title_id);
     HW::AES::InitKeys();
-    Service::Init(*this, loading_title_id, lle_modules, !app_loader->DoingInitialSetup());
+    // On save-state loads, ServiceManager, ArchiveManager, and Kernel named_ports are immediately
+    // replaced by deserialization; skip constructing 35+ throwaway HLE services and ports here.
+    if (!loading_state) {
+        Service::Init(*this, loading_title_id, lle_modules, !app_loader->DoingInitialSetup());
+    }
 #ifdef ENABLE_GDBSTUB
     GDBStub::DeferStart();
 #endif
@@ -977,13 +990,18 @@ System::ResultStatus System::Init(Frontend::EmuWindow& emu_window,
         registered_image_interface = std::make_shared<Frontend::ImageInterface>();
     }
 
-    custom_tex_manager = std::make_unique<VideoCore::CustomTexManager>(*this);
-
     auto gsp = service_manager->GetService<Service::GSP::GSP_GPU>("gsp::Gpu");
-    gpu = std::make_unique<VideoCore::GPU>(*this, emu_window, secondary_window);
-    gpu->SetInterruptHandler([gsp](Service::GSP::InterruptId interrupt_id, u64 wait_delay_ns) {
-        gsp->SignalInterrupt(interrupt_id, wait_delay_ns);
-    });
+    if (reusing_hw) {
+        gpu->RebindTiming();
+    } else {
+        custom_tex_manager = std::make_unique<VideoCore::CustomTexManager>(*this);
+        gpu = std::make_unique<VideoCore::GPU>(*this, emu_window, secondary_window);
+    }
+    if (gsp) {
+        gpu->SetInterruptHandler([gsp](Service::GSP::InterruptId interrupt_id, u64 wait_delay_ns) {
+            gsp->SignalInterrupt(interrupt_id, wait_delay_ns);
+        });
+    }
 
     auto plg_ldr = Service::PLGLDR::GetService(*this);
     if (plg_ldr) {
@@ -1105,7 +1123,23 @@ void System::Shutdown(bool is_deserializing) {
     // Shutdown emulation session
     is_powered_on = false;
 
-    gpu.reset();
+    // On save-state loads, keep host hardware objects alive (Vulkan device/swapchains/shader
+    // caches, Cubeb audio sink, 274 MiB SharedBacking, Timing, CustomTexManager) so loading a
+    // state doesn't pay ~1.5s+ of teardown, Cubeb reopen, and shader/pipeline cache rebuilds.
+    const bool reuse_hw =
+        is_deserializing && memory && timing && gpu && custom_tex_manager &&
+        !Core::NCE::NativeExecutionWanted() &&
+        Settings::values.audio_emulation.GetValue() == Settings::AudioEmulation::HLE &&
+        dynamic_cast<AudioCore::DspHle*>(dsp_core.get()) != nullptr;
+
+    if (reuse_hw) {
+        gpu->ClearAll(false);
+        gpu->PrepareForStateLoad();
+        static_cast<AudioCore::DspHle*>(dsp_core.get())->PrepareForStateLoad();
+    } else {
+        gpu.reset();
+        custom_tex_manager.reset();
+    }
     if (!is_deserializing) {
         lle_modules.clear();
 #ifdef ENABLE_GDBSTUB
@@ -1114,10 +1148,11 @@ void System::Shutdown(bool is_deserializing) {
         perf_stats.reset();
         app_loader.reset();
     }
-    custom_tex_manager.reset();
     archive_manager.reset();
     service_manager.reset();
-    dsp_core.reset();
+    if (!reuse_hw) {
+        dsp_core.reset();
+    }
     kernel.reset();
     cpu_cores.clear();
     nce_session.reset();
@@ -1140,7 +1175,9 @@ void System::Shutdown(bool is_deserializing) {
     }
 #endif
     exclusive_monitor.reset();
-    timing.reset();
+    if (!reuse_hw) {
+        timing.reset();
+    }
 
     if (video_dumper && video_dumper->IsDumping()) {
         video_dumper->StopDumping();
@@ -1151,7 +1188,11 @@ void System::Shutdown(bool is_deserializing) {
         room_member->SendGameInfo(game_info);
     }
 
-    memory.reset();
+    if (reuse_hw) {
+        memory->ResetForStateLoad();
+    } else {
+        memory.reset();
+    }
 
     SetInfoLEDColor({});
 
@@ -1301,18 +1342,29 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
     }
     ar & mem_mode;
 
+    using SteadyClock = std::chrono::steady_clock;
+    const auto t_start = SteadyClock::now();
+    SteadyClock::time_point t_shutdown = t_start;
+    SteadyClock::time_point t_init = t_start;
+
+    bool reused_hw = false;
     if (Archive::is_loading::value) {
         // When loading, we want to make sure any lingering state gets cleared out before we begin.
-        // Shutdown, but persist a few things between loads...
+        // Shutdown, but persist host hardware objects (Vulkan, Cubeb, SharedBacking) when safe...
         Shutdown(true);
+        t_shutdown = SteadyClock::now();
+        reused_hw = memory != nullptr && gpu != nullptr;
 
         [[maybe_unused]] const System::ResultStatus result =
             Init(*m_emu_window, m_secondary_window, mem_mode, num_cores);
+        t_init = SteadyClock::now();
     }
 
-    // Flush on save, don't flush on load
+    // Flush on save, don't flush on load (reused GPU was already cleared cleanly in Shutdown(true))
     const bool should_flush = !Archive::is_loading::value;
-    gpu->ClearAll(should_flush);
+    if (should_flush || !reused_hw) {
+        gpu->ClearAll(should_flush);
+    }
     if (Archive::is_saving::value) {
         // Before anything that would have to record it is written
         gpu->FinishHeldTransfer();
@@ -1321,22 +1373,34 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
     for (u32 i = 0; i < num_cores; i++) {
         ar&* cpu_cores[i].get();
     }
+    const auto t_cores = SteadyClock::now();
     ar&* service_manager.get();
     ar&* archive_manager.get();
 
     // NOTE: DSP doesn't like being destroyed and recreated. So instead we do an inline
     // serialization; this means that the DSP Settings need to match for loading to work.
     auto dsp_hle = dynamic_cast<AudioCore::DspHle*>(dsp_core.get());
+    SCOPE_EXIT({
+        if (Archive::is_loading::value && dsp_hle && reused_hw) {
+            dsp_hle->FinishStateLoad();
+        }
+    });
     if (dsp_hle) {
         ar&* dsp_hle;
     } else {
         throw std::runtime_error("LLE audio not supported for save states");
     }
+    const auto t_services = SteadyClock::now();
 
     ar&* memory.get();
+    if (Archive::is_loading::value && dsp_hle && reused_hw) {
+        dsp_hle->FinishStateLoad();
+    }
+    const auto t_memory = SteadyClock::now();
     ar&* kernel.get();
     ar&* gpu.get();
     ar & movie;
+    const auto t_kernel_gpu = SteadyClock::now();
 
     // This needs to be set from somewhere - might as well be here!
     if (Archive::is_loading::value) {
@@ -1363,6 +1427,11 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
             gsp->SignalInterrupt(interrupt_id, wait_delay_ns);
         });
 
+        if (auto plg_ldr = Service::PLGLDR::GetService(*this)) {
+            plg_ldr->SetEnabled(Settings::values.plugin_loader_enabled.GetValue());
+            plg_ldr->SetAllowGameChangeState(Settings::values.allow_plugin_loader.GetValue());
+        }
+
         // Apply per program settings and switch the shader cache to the title running when the
         // savestate was created.
         // TODO(PabloMK7): Find better way to obtain the program ID.
@@ -1377,6 +1446,17 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
                 }
             }
         }
+
+        const auto ms = [](SteadyClock::time_point a, SteadyClock::time_point b) {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
+        };
+        const auto t_post = SteadyClock::now();
+        LOG_INFO(Core,
+                 "LoadState phases (reuse_hw={}): shutdown {} ms, init {} ms, cores {} ms, "
+                 "services {} ms, memory {} ms, kernel+gpu {} ms, post {} ms",
+                 reused_hw, ms(t_start, t_shutdown), ms(t_shutdown, t_init), ms(t_init, t_cores),
+                 ms(t_cores, t_services), ms(t_services, t_memory), ms(t_memory, t_kernel_gpu),
+                 ms(t_kernel_gpu, t_post));
     } else {
         u32 cheats_pid = cheat_engine.GetConnectedPID();
         ar & cheats_pid;

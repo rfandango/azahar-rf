@@ -17,6 +17,8 @@ add_library(citra_common STATIC EXCLUDE_FROM_ALL
     bit_field.natvis
     bit_set.h
     bounded_threadsafe_queue.h
+    checked.cpp
+    checked.h
     cityhash.cpp
     cityhash.h
     color.h

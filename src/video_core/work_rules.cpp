@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <fmt/format.h>
+#include "common/checked.h"
 #include "common/logging/log.h"
 #include "video_core/work_rules.h"
 
@@ -79,6 +80,7 @@ Vote WorkRules::AskAll(u32 Counts::*kind, Ask&& ask) {
 }
 
 bool WorkRules::LeavesOutDraw(DrawFacts& facts) {
+    CHECKED_GPU_SIDE("WorkRules::LeavesOutDraw");
     using Clock = std::chrono::steady_clock;
     const Busy at_work{busy};
     const Vote vote = AskAll(&Counts::draws, [&](Entry& entry) {
@@ -97,12 +99,14 @@ bool WorkRules::LeavesOutDraw(DrawFacts& facts) {
 }
 
 bool WorkRules::LeavesOutFill(const FillFacts& facts) {
+    CHECKED_GPU_SIDE("WorkRules::LeavesOutFill");
     const Busy at_work{busy};
     return AskAll(&Counts::fills, [&](Entry& entry) { return entry.rule->OnFill(facts); }) !=
            Vote::Carry;
 }
 
 bool WorkRules::LeavesOutTransfer(const TransferFacts& facts) {
+    CHECKED_GPU_SIDE("WorkRules::LeavesOutTransfer");
     const Busy at_work{busy};
     return AskAll(&Counts::transfers,
                   [&](Entry& entry) { return entry.rule->OnTransfer(facts); }) != Vote::Carry;
@@ -116,6 +120,7 @@ void WorkRules::OtherWork() {
 }
 
 void WorkRules::GameAccess(PAddr from, PAddr to, bool write) {
+    CHECKED_GPU_SIDE("WorkRules::GameAccess");
     if (busy) {
         return;
     }
@@ -133,6 +138,7 @@ void WorkRules::Settle() {
 }
 
 void WorkRules::EndFrame(const FrameFacts& facts) {
+    CHECKED_GPU_SIDE("WorkRules::EndFrame");
     const Busy at_work{busy};
     for (auto& entry : entries) {
         entry->rule->OnFrameEnd(facts);

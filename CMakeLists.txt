@@ -169,6 +169,7 @@ option(CITRA_USE_PRECOMPILED_HEADERS "Use precompiled headers" ON)
 option(CITRA_WARNINGS_AS_ERRORS "Enable warnings as errors" ON)
 option(CITRA_ADDRESS_SANITIZE "Enable address sanitizer" OFF)
 option(ENABLE_PROFILING "Build with frame pointers and (on Android) trace markers for profilers" OFF)
+option(ENABLE_CHECKS "Build with the checks of what the code keeps to by convention only (src/common/checked.h)" OFF)
 option(ENABLE_CCACHE "Use ccache to speed up subsequent builds" OFF)
 
 # Handle incompatible options for libretro builds
@@ -306,6 +307,15 @@ if (ENABLE_PROFILING)
         add_compile_definitions(CITRA_ENABLE_TRACE_MARKERS)
     endif()
     message(STATUS "Profiling support enabled")
+endif()
+
+# Checks of what the code keeps to by convention only: which thread may call what while GPU
+# commands are being carried out, and that writes to the emulated memory are announced
+# (see src/common/checked.h)
+# =======================================================================
+if (ENABLE_CHECKS)
+    add_compile_definitions(AZAHAR_CHECKED)
+    message(STATUS "Checked build")
 endif()
 
 # Check for march=native support
