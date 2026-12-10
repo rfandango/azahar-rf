@@ -27,4 +27,19 @@ Available per game from the **Mods** screen (long-press a game in the library).
 | The Legend of Zelda: Ocarina of Time 3D | 60 FPS, 120 FPS, Free camera | EUR, USA, KOR |
 | Xenoblade Chronicles 3D | High detail models | EUR, JPN |
 
+## Custom textures with KTX1 mipmaps
+
+Add `ktx_mipmaps` to `pack.json` in the game's texture directory. Each path is relative to that directory, and each array index selects a mip level in the KTX file. For each level, supply a hexadecimal hash of an original game texture, an array of hashes that share the same replacement, or `null` to skip that level. Set `skip_mipmap` to `false` and keep the texture pack's existing `use_new_hash` setting.
+
+```json
+{
+  "options": { "skip_mipmap": false, "use_new_hash": false, "flip_png_files": true },
+  "ktx_mipmaps": {
+    "environment/terrain.ktx": ["20082F9870422111", "A9F92A521A12B809"]
+  }
+}
+```
+
+Existing `textures` mappings and filename-based replacements still work. Use only one replacement per original texture hash and map type.
+
 *Azahar RF is not affiliated with or endorsed by Nintendo or the Azahar project.*

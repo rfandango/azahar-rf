@@ -24,9 +24,16 @@ namespace VideoCore {
 
 class SurfaceParams;
 
+enum class CustomUploadResult {
+    Uploaded,
+    WaitForBase,
+    Discard,
+};
+
 struct AsyncUpload {
+    const void* owner;
     const Material* material;
-    std::function<bool()> func;
+    std::function<CustomUploadResult()> func;
 };
 
 class CustomTexManager {
@@ -57,7 +64,11 @@ public:
     Material* GetMaterial(u64 data_hash);
 
     /// Decodes the textures in material to a consumable format and uploads it.
-    bool Decode(Material* material, std::function<bool()>&& upload);
+    bool Decode(const void* owner, Material* material,
+                std::function<CustomUploadResult()>&& upload);
+
+    /// Remove callbacks owned by a rasterizer cache that is being destroyed.
+    void CancelUploads(const void* owner);
 
     /// True when mipmap uploads should be skipped (legacy packs only)
     bool SkipMipmaps() const noexcept {
@@ -74,7 +85,7 @@ private:
     bool ParseFilename(const FileUtil::FSTEntry& file, CustomTexture* texture);
 
     /// Returns a vector of all custom texture files.
-    std::vector<FileUtil::FSTEntry> GetTextures(u64 title_id);
+    std::vector<FileUtil::FSTEntry> GetTextures(const std::string& load_path);
 
     /// Creates the thread workers.
     void CreateWorkers();
@@ -85,6 +96,7 @@ private:
     std::unordered_set<u64> dumped_textures;
     std::unordered_map<u64, std::unique_ptr<Material>> material_map;
     std::unordered_map<std::string, std::vector<u64>> path_to_hash_map;
+    std::unordered_map<std::string, std::vector<std::vector<u64>>> ktx_mip_mappings;
     std::vector<std::unique_ptr<CustomTexture>> custom_textures;
     std::list<AsyncUpload> async_uploads;
     std::unique_ptr<Common::ThreadWorker> workers;

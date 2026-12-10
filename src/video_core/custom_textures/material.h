@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -37,7 +38,8 @@ public:
     explicit CustomTexture(Frontend::ImageInterface& image_interface);
     ~CustomTexture();
 
-    void LoadFromDisk(bool flip_png);
+    // Returns true when this call loads new data rather than reusing a shared map.
+    bool LoadFromDisk(bool flip_png);
 
     [[nodiscard]] bool IsParsed() const noexcept {
         return file_format != CustomFileFormat::None && !hashes.empty();
@@ -52,12 +54,15 @@ private:
 
     void LoadDDS(std::span<const u8> input);
 
+    bool load_attempted{};
+
 public:
     Frontend::ImageInterface& image_interface;
     std::string path;
     u32 width;
     u32 height;
     std::vector<u64> hashes;
+    std::optional<u32> ktx_mip;
     std::mutex decode_mutex;
     CustomPixelFormat format;
     CustomFileFormat file_format;

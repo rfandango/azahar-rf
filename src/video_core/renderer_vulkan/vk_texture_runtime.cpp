@@ -2273,7 +2273,8 @@ void Surface::UploadCustom(const VideoCore::Material* material, u32 level) {
             .src_image = Image(type),
         };
 
-        const auto [data, offset, invalidate] = runtime.upload_buffer.Map(custom_size, 0);
+        // All supported custom texel block sizes divide 16.
+        const auto [data, offset, invalidate] = runtime.upload_buffer.Map(custom_size, 16);
         std::memcpy(data, texture->data.data(), custom_size);
         runtime.upload_buffer.Commit(custom_size);
 
@@ -2282,7 +2283,7 @@ void Surface::UploadCustom(const VideoCore::Material* material, u32 level) {
             const vk::BufferImageCopy buffer_image_copy = {
                 .bufferOffset = offset,
                 .bufferRowLength = 0,
-                .bufferImageHeight = rect.GetHeight(),
+                .bufferImageHeight = 0,
                 .imageSubresource{
                     .aspectMask = params.aspect,
                     .mipLevel = level,
@@ -2326,7 +2327,7 @@ void Surface::UploadCustom(const VideoCore::Material* material, u32 level) {
     };
 
     upload(Type::Base, color);
-    if (auto* texture = material->textures[u32(MapType::Normal)]) {
+    if (auto* texture = material->Map(MapType::Normal); texture && handles[Type::Custom].image) {
         upload(Type::Custom, texture);
     }
 }
