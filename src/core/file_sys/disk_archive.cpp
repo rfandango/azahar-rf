@@ -61,6 +61,12 @@ u64 DiskFile::GetSize() const {
 }
 
 bool DiskFile::SetSize(const u64 size) const {
+    // Games can call SetSize on a file they opened read-only, usually with the size it already
+    // has (Luigi's Mansion does this for every save slot at boot). Resizing that file can't work
+    // and has always been reported as success; failing it makes the game rewrite the slot empty.
+    if (!mode.write_flag || file->GetSize() == size) {
+        return true;
+    }
     if (!file->Resize(size) || !file->Flush()) {
         LOG_ERROR(Service_FS, "SetSize({}) failed on {}", size, file->Filename());
         return false;
