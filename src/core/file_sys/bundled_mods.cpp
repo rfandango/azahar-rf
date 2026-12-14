@@ -70,17 +70,29 @@ std::vector<std::pair<std::string, std::string>> ReadIni(const std::string& text
     return values;
 }
 
-std::string ExheaderHash(const ExHeader_Header& exheader) {
-    std::array<u8, sizeof(ExHeader_Header)> bytes;
-    std::memcpy(bytes.data(), &exheader, bytes.size());
-    std::memset(bytes.data() + BSS_SIZE_OFFSET, 0, sizeof(u32));
+std::string Sha256Hex(const u8* data, std::size_t size) {
     std::array<u8, CryptoPP::SHA256::DIGESTSIZE> digest;
-    CryptoPP::SHA256().CalculateDigest(digest.data(), bytes.data(), bytes.size());
+    CryptoPP::SHA256().CalculateDigest(digest.data(), data, size);
     std::string hex;
+    hex.reserve(digest.size() * 2);
     for (const u8 b : digest) {
         hex += fmt::format("{:02x}", b);
     }
     return hex;
+}
+
+std::string ExheaderHash(const ExHeader_Header& exheader) {
+    std::array<u8, sizeof(ExHeader_Header)> bytes;
+    std::memcpy(bytes.data(), &exheader, bytes.size());
+    std::memset(bytes.data() + BSS_SIZE_OFFSET, 0, sizeof(u32));
+    return Sha256Hex(bytes.data(), bytes.size());
+}
+
+std::string CodeHash(std::span<const u8> code) {
+    if (code.empty()) {
+        return {};
+    }
+    return Sha256Hex(code.data(), code.size());
 }
 
 /// An IPS patch's records, without "PATCH" before them and "EOF" after (as
@@ -236,9 +248,11 @@ std::optional<Known::Value> ParseValue(const std::string& line) {
     return value;
 }
 
-/// Matches a mod.ini against the booted game's extended header hash.
-/// Supports the default `exheader` + `code.ips` + `bss` fields as well as optional
-/// `variant = <exheader> <ips_file> [bss]` lines for additional revisions of the same title ID.
+/// Matches a mod.ini against the booted game's extended header hash and decompressed .code hash.
+/// Supports `exheader` + `variant = <exheader> <ips_file> [bss]` (checked first so override
+/// exheaders like Project Restoration take precedence) and distribution-independent `code_hash` +
+/// `code_variant = <code_hash> <ips_file> [bss]` (matching cartridge, eShop, CIA, and decrypted
+/// dumps with identical executable code).
 struct MatchedVariant {
     bool matched = false;
     std::string ips_file{"code.ips"};
@@ -247,45 +261,64 @@ struct MatchedVariant {
 };
 
 MatchedVariant MatchVariant(const std::vector<std::pair<std::string, std::string>>& entries,
-                            const std::string& actual) {
+                            const std::string& actual_header, const std::string& actual_code) {
     MatchedVariant result;
     u32 default_bss = 0;
+    std::string primary_code_expected;
     for (const auto& [key, value] : entries) {
         if (key == "exheader") {
             result.primary_expected = value;
+        } else if (key == "code_hash") {
+            primary_code_expected = value;
         } else if (key == "bss") {
             default_bss = static_cast<u32>(std::stoul(value, nullptr, 0));
         }
     }
-    if (!result.primary_expected.empty() && actual == result.primary_expected) {
+    if (!result.primary_expected.empty() && actual_header == result.primary_expected) {
         result.matched = true;
         result.bss = default_bss;
         return result;
     }
-    for (const auto& [key, value] : entries) {
-        if (key != "variant") {
-            continue;
+    const auto match_variant_lines = [&](const char* variant_key, const std::string& actual) {
+        for (const auto& [key, value] : entries) {
+            if (key != variant_key) {
+                continue;
+            }
+            std::istringstream in{value};
+            std::string hash, ips_name, bss_str;
+            if (!(in >> hash >> ips_name)) {
+                continue;
+            }
+            if (hash != actual) {
+                continue;
+            }
+            result.matched = true;
+            result.ips_file = (ips_name == "-") ? std::string{} : ips_name;
+            result.bss = (in >> bss_str) ? static_cast<u32>(std::stoul(bss_str, nullptr, 0))
+                                         : default_bss;
+            return true;
         }
-        std::istringstream in{value};
-        std::string hash, ips_name, bss_str;
-        if (!(in >> hash >> ips_name)) {
-            continue;
-        }
-        if (hash != actual) {
-            continue;
-        }
-        result.matched = true;
-        result.ips_file = (ips_name == "-") ? std::string{} : ips_name;
-        result.bss = (in >> bss_str) ? static_cast<u32>(std::stoul(bss_str, nullptr, 0))
-                                     : default_bss;
+        return false;
+    };
+    if (match_variant_lines("variant", actual_header)) {
         return result;
+    }
+    if (!actual_code.empty()) {
+        if (!primary_code_expected.empty() && actual_code == primary_code_expected) {
+            result.matched = true;
+            result.bss = default_bss;
+            return result;
+        }
+        if (match_variant_lines("code_variant", actual_code)) {
+            return result;
+        }
     }
     return result;
 }
 
-/// The mods made for this version of the game (its extended header's hash), whether chosen or
-/// not: a save state may come from a boot that used any of them
-void Survey(u64 title_id, const std::string& header) {
+/// The mods made for this version of the game (its extended header's or code's hash), whether
+/// chosen or not: a save state may come from a boot that used any of them
+void Survey(u64 title_id, const std::string& header, const std::string& code_hash) {
     known.clear();
     std::error_code ec;
     const std::filesystem::path dir{fmt::format("{}{:016X}", root, title_id)};
@@ -299,7 +332,7 @@ void Survey(u64 title_id, const std::string& header) {
             continue;
         }
         const auto entries = ReadIni(ini_text);
-        const auto match = MatchVariant(entries, header);
+        const auto match = MatchVariant(entries, header, code_hash);
         if (!match.matched) {
             continue;
         }
@@ -339,7 +372,7 @@ void SetRoot(std::string new_root) {
     }
 }
 
-Use Begin(u64 program_id, const ExHeader_Header& exheader) {
+Use Begin(u64 program_id, const ExHeader_Header& exheader, std::span<const u8> code) {
     std::scoped_lock lock{mutex};
     refresh_multiplier = 1;
     known.clear();
@@ -353,8 +386,9 @@ Use Begin(u64 program_id, const ExHeader_Header& exheader) {
                              ? program_id & ~UPDATE_MASK
                              : program_id;
     const std::string actual = ExheaderHash(exheader);
+    const std::string actual_code = CodeHash(code);
     // (With none chosen too: a save state from a boot with one has its values put back)
-    Survey(title_id, actual);
+    Survey(title_id, actual, actual_code);
     const bool wide_active = Settings::values.wide_top_screen.GetValue();
     std::vector<std::string> requested;
     std::istringstream ids{Settings::values.fps_mod.GetValue()};
@@ -410,12 +444,12 @@ Use Begin(u64 program_id, const ExHeader_Header& exheader) {
             LOG_INFO(Loader, "Built-in mod {} ({}) skipped: 16:9 top screen is off", id, name);
             continue;
         }
-        const auto match = MatchVariant(entries, actual);
+        const auto match = MatchVariant(entries, actual, actual_code);
         if (!match.matched) {
             LOG_WARNING(Loader,
                         "Built-in mod {} ({}) left out: made for another version of {:016X} "
-                        "(header {}, the mod's {})",
-                        id, name, title_id, actual, match.primary_expected);
+                        "(header {}, code {}, the mod's {})",
+                        id, name, title_id, actual, actual_code, match.primary_expected);
             left_out.push_back(fmt::format("{} was not used: it is for another version of this "
                                            "game (region, revision or update data).",
                                            name));

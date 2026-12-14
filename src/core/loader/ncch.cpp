@@ -159,7 +159,7 @@ ResultStatus AppLoader_NCCH::LoadExec(std::shared_ptr<Kernel::Process>& process)
         // The app's built-in mod chosen for this game, if it fits this game's version: its .bss
         // for the patch's own state, its code patch, its display rate
         const FileSys::BundledMods::Use mod =
-            FileSys::BundledMods::Begin(program_id, overlay_ncch->exheader_header);
+            FileSys::BundledMods::Begin(program_id, overlay_ncch->exheader_header, code);
         const u32 bss_size =
             std::max(overlay_ncch->exheader_header.codeset_info.bss_size, mod.bss_size);
 

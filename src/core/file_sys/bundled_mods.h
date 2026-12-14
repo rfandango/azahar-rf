@@ -5,6 +5,7 @@
 #pragma once
 
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 #include "common/common_types.h"
@@ -24,6 +25,7 @@ namespace FileSys::BundledMods {
  *   refresh = 2            ; the emulated display at 2 x 60 Hz while the mod is in use
  *   bss = 0x80684          ; the .bss the patch's own state needs (optional)
  *   exheader = <sha256>    ; the game's extended header, its .bss size taken as 0
+ *   code_hash = <sha256>   ; optional SHA-256 of decompressed .code (distribution-independent)
  *   state = 004BEEFC 4 1 2 when 004BEF00 4 2   ; a value it keeps otherwise (see ValueChange)
  *
  * A game uses the ones ticked for it on the Mods screen (Settings::values.fps_mod: their folders
@@ -55,7 +57,7 @@ struct Use {
  * emulated display's. Called on every boot: with no mod chosen, or none that fits, the display
  * is at 60 Hz.
  */
-Use Begin(u64 program_id, const ExHeader_Header& exheader);
+Use Begin(u64 program_id, const ExHeader_Header& exheader, std::span<const u8> code = {});
 
 /// The emulated display's multiplier the mod in use wants (1: none)
 u32 RefreshMultiplier();
