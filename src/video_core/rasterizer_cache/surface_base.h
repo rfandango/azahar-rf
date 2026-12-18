@@ -23,6 +23,7 @@ enum class SurfaceFlagBits : u32 {
     Custom = 1 << 3,       ///< Surface texture has been replaced with a custom texture.
     ShadowSource = 1 << 4, ///< Surface is used as a shadow source.
     RenderTarget = 1 << 5, ///< Surface was a render target.
+    GenerateCustomMipmaps = 1 << 6, ///< The pack requests generation from its custom base.
 };
 DECLARE_ENUM_FLAG_OPERATORS(SurfaceFlagBits);
 
@@ -139,6 +140,8 @@ public:
     /// over. The uploads are of the blocks (TranscodeETC1). Set by the backend that can.
     bool keeps_etc_blocks{};
     const Material* material = nullptr;
+    /// The base replacement awaiting upload, before it becomes the surface's material.
+    const Material* pending_custom_base = nullptr;
     SurfaceRegions invalid_regions;
     /// What of the surface was valid at some time: the part its image on the host has been
     /// given contents for, by a load, a copy, a clear or a draw. The rest of the image is as
