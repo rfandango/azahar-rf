@@ -2,6 +2,7 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstring>
@@ -339,6 +340,41 @@ TEST_CASE("Z3DSReadIOFile concurrent OpenCopy over dup'd fd:// handles", "[commo
     }
 
     std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("DirectRomFSReader retries incomplete pages without joining across a gap", "[common]") {
+    // A read spanning two pages hits an I/O short read just before the page boundary.
+    class ShortReadFile final : public FileUtil::IOFile {
+    public:
+        u64 GetSize() const override {
+            return 8192 + 2;
+        }
+
+        std::size_t ReadAtImpl(void* data, std::size_t length, std::size_t offset) override {
+            if (offset == 0 && first) {
+                first = false;
+                length = std::min<std::size_t>(length, 8191);
+            } else if (offset == 8192) {
+                length = std::min<std::size_t>(length, 2);
+            }
+            std::memset(data, offset == 0 ? 0x11 : 0x22, length);
+            return length;
+        }
+
+    private:
+        bool first = true;
+    };
+
+    FileSys::DirectRomFSReader reader{std::make_unique<ShortReadFile>()};
+    std::array<u8, 4> data{};
+    CHECK(reader.ReadFile(8190, data.size(), data.data()) == 1);
+    CHECK(data == std::array<u8, 4>{0x11, 0, 0, 0});
+    CHECK_FALSE(reader.CacheReady(0, 8192));
+    CHECK_FALSE(reader.CacheReady(8192, 2));
+
+    REQUIRE(reader.ReadFile(8190, data.size(), data.data()) == data.size());
+    CHECK(data == std::array<u8, 4>{0x11, 0x11, 0x22, 0x22});
+    CHECK(reader.CacheReady(8190, data.size()));
 }
 
 TEST_CASE("DirectRomFSReader CacheReady accuracy and concurrent thread-safety", "[common]") {

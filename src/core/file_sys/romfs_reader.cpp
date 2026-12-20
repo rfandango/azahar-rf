@@ -69,10 +69,11 @@ std::size_t DirectRomFSReader::ReadFile(std::size_t offset, std::size_t length, 
 
         // Cache miss: perform storage I/O outside cache_mutex so CacheReady() and hits stay
         // unblocked while this worker waits on storage.
+        const std::size_t page_size = std::min(cache_line_size, file_size - page);
         CachePage fetched{};
         {
             std::scoped_lock io_lock(io_mutex);
-            fetched.valid_size = file->ReadAtBytes(fetched.data.data(), cache_line_size, page);
+            fetched.valid_size = file->ReadAtBytes(fetched.data.data(), page_size, page);
         }
         LOG_TRACE(Service_FS, "RomFS Cache MISS: page={}, length={}, into={}", page, seg_len,
                   in_page_offset);
@@ -83,6 +84,10 @@ std::size_t DirectRomFSReader::ReadFile(std::size_t offset, std::size_t length, 
                 : 0;
         std::memcpy(buffer + read_progress, fetched.data.data() + in_page_offset, copy_amount);
         read_progress += copy_amount;
+        // A short read leaves a gap. Do not append the next page or cache the partial one.
+        if (fetched.valid_size != page_size) {
+            return read_progress;
+        }
 
         {
             std::unique_lock cache_lock(cache_mutex);
