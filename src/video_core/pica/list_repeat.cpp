@@ -108,6 +108,7 @@ void PicaCore::ForgetListRepeats() {
 
 void PicaCore::VerifyKeptImage(PAddr list, u32 slot) {
     ListRepeat& repeat = *list_repeat;
+    const ListRepeat::AtTarget at_target{regs.internal, repeat.records[slot].target};
     const u32 differing = rasterizer->VerifyListResult(slot, repeat.records[slot].area);
     repeat.verified.fetch_add(1, std::memory_order_relaxed);
     if (differing != 0) {
@@ -146,6 +147,7 @@ u32 PicaCore::KeepRunImage(u32 slot, u32 draws) {
     // Depth and stencil only where a draw wrote them: else they hold what they held before,
     // which the first draw's key has (or no draw went by)
     const bool keep_depth = repeat.with_depth && repeat.writes_depth;
+    const ListRepeat::AtTarget at_target{regs.internal, repeat.target};
     // Room for one more kept image: one whose list has not come for a while gives way, if there
     // is one
     const auto kept_count =
@@ -201,6 +203,7 @@ u32 PicaCore::KeepRunImage(u32 slot, u32 draws) {
     record.kept = true;
     record.kept_draws = draws;
     record.area = repeat.area;
+    record.target = repeat.target;
     record.with_depth = repeat.with_depth;
     record.keep_depth = keep_depth;
     if (!keep_depth) {
@@ -500,6 +503,7 @@ bool PicaCore::RunListChecking(const u8* head, u32 size) {
         if (work_rules != nullptr) {
             work_rules->OtherWork();
         }
+        const ListRepeat::AtTarget at_target{regs.internal, record.target};
         same = rasterizer->RestoreListResult(static_cast<u32>(&record - repeat.records.data()),
                                              record.area, record.keep_depth);
         if (!same) {
@@ -587,7 +591,11 @@ bool PicaCore::RepeatOnDraw(bool is_indexed, Facts& facts) {
             if (work_rules != nullptr) {
                 work_rules->OtherWork();
             }
-            if (!rasterizer->RestoreListResult(slot, record.area, record.keep_depth)) {
+            const bool put_back = [&] {
+                const ListRepeat::AtTarget at_target{regs.internal, record.target};
+                return rasterizer->RestoreListResult(slot, record.area, record.keep_depth);
+            }();
+            if (!put_back) {
                 repeat.not_put_back.fetch_add(1, std::memory_order_relaxed);
                 repeat.different = true;
                 return true;
@@ -701,6 +709,7 @@ bool PicaCore::RepeatOnDraw(bool is_indexed, Facts& facts) {
         prior = *before;
         repeat.first = false;
         repeat.area = area;
+        repeat.target = {r.framebuffer, r.rasterizer};
         repeat.color = framebuffer.GetColorBufferPhysicalAddress();
         repeat.depth = framebuffer.GetDepthBufferPhysicalAddress();
         repeat.color_bytes = framebuffer.GetWidth() * framebuffer.GetHeight() *

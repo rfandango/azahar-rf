@@ -88,6 +88,37 @@ static_assert(sizeof(CommandHeader) == sizeof(u32), "CommandHeader has incorrect
  * the list raises are held while it is checked, and raised as they would have been.
  */
 struct PicaCore::ListRepeat : ListRepeatPolicy::Thresholds {
+    /// The registers that tell a renderer which target a draw goes into
+    struct Target {
+        FramebufferRegs framebuffer{};
+        RasterizerRegs rasterizer{};
+    };
+    /**
+     * Has the registers name the target of a run's draws while the renderer keeps its picture or
+     * puts it back, which it does in the target they name. What they name where the list ends
+     * need not be that: a list can set the next one's target after its last draw. The HOME Menu
+     * draws the plates behind its icons with such a list: the next target's picture was kept and
+     * put back in their place, and the plates stayed as the fill before the list left them.
+     */
+    class AtTarget {
+    public:
+        AtTarget(RegsInternal& regs_, const Target& target)
+            : regs{regs_}, now{regs_.framebuffer, regs_.rasterizer} {
+            regs.framebuffer = target.framebuffer;
+            regs.rasterizer = target.rasterizer;
+        }
+        ~AtTarget() {
+            regs.framebuffer = now.framebuffer;
+            regs.rasterizer = now.rasterizer;
+        }
+        AtTarget(const AtTarget&) = delete;
+        AtTarget& operator=(const AtTarget&) = delete;
+
+    private:
+        RegsInternal& regs;
+        Target now;
+    };
+
     /// A draw's key is made of these parts (see RepeatDrawKey): the registers in twelve blocks;
     /// the vertex shader's program, its bools and ints, its floats read; the same of the
     /// geometry shader; the default attributes; the tables; the vertex data; the textures
@@ -116,6 +147,8 @@ struct PicaCore::ListRepeat : ListRepeatPolicy::Thresholds {
         PAddr depth_addr{};
         u32 colour_bytes{};
         u32 depth_bytes{};
+        /// The target the kept image is of
+        Target target{};
         /// Where the list draws (ListRole) and how many lists that drew there had come since
         /// the last transfer when it came: a list sent from another place each time is found
         /// by these (Metal Gear Solid's touch screen comes from two buffers in turn, a little
@@ -216,6 +249,8 @@ struct PicaCore::ListRepeat : ListRepeatPolicy::Thresholds {
     }
 
     Common::Rectangle<s32> area{};
+    /// The target of the run's draws, as its first draw found it
+    Target target{};
     PAddr color{};
     PAddr depth{};
     u32 color_bytes{};
