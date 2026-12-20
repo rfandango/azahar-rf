@@ -47,6 +47,8 @@
 #include "core/frontend/applets/default_applets.h"
 #include "core/frontend/camera/factory.h"
 #include "core/hle/service/am/am.h"
+#include "core/hle/service/apt/applet_manager.h"
+#include "core/hle/service/apt/apt.h"
 #include "core/hle/service/fs/archive.h"
 #include "core/hle/service/nfc/nfc.h"
 #include "core/hw/unique_data.h"
@@ -117,6 +119,18 @@ jlong ptm_current_title_id = std::numeric_limits<jlong>::max(); // Arbitrary def
 std::atomic<bool> stop_run{true};
 std::atomic<bool> pause_emulation{false};
 std::atomic<int> startup_load_state_slot{-1};
+/// The application in front, for the frontend: its title ID (0 if there is none, as while the
+/// HOME Menu is) and its media type
+std::atomic<u64> front_application{0};
+std::atomic<u8> front_application_media{0};
+
+/// Notes the application in front. Called on the emulation thread, which the APT state is of.
+static void NoteFrontApplication(Core::System& system) {
+    const auto apt = Service::APT::GetModule(system);
+    const auto front = apt ? apt->GetAppletManager()->GetFrontApplication() : std::nullopt;
+    front_application_media = front ? static_cast<u8>(front->second) : 0;
+    front_application = front ? front->first : 0;
+}
 
 std::mutex paused_mutex;
 std::mutex running_mutex;
@@ -443,6 +457,7 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
         if (!pause_emulation) {
             const auto result = system.RunLoop();
             if (result == Core::System::ResultStatus::Success) {
+                NoteFrontApplication(system);
                 continue;
             }
             if (result == Core::System::ResultStatus::ShutdownRequested) {
@@ -1017,6 +1032,21 @@ void Java_org_citra_citra_1emu_NativeLibrary_stopEmulation([[maybe_unused]] JNIE
 jboolean Java_org_citra_citra_1emu_NativeLibrary_isRunning([[maybe_unused]] JNIEnv* env,
                                                            [[maybe_unused]] jobject obj) {
     return static_cast<jboolean>(!stop_run);
+}
+
+jlong Java_org_citra_citra_1emu_NativeLibrary_getFrontApplicationTitleId(
+    [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj) {
+    return stop_run ? 0 : static_cast<jlong>(front_application.load());
+}
+
+jstring Java_org_citra_citra_1emu_NativeLibrary_getFrontApplicationPath(
+    JNIEnv* env, [[maybe_unused]] jobject obj) {
+    const u64 title_id = front_application;
+    if (stop_run || title_id == 0) {
+        return ToJString(env, "");
+    }
+    const auto media_type = static_cast<Service::FS::MediaType>(front_application_media.load());
+    return ToJString(env, Service::AM::GetTitleContentPath(media_type, title_id));
 }
 
 jlong Java_org_citra_citra_1emu_NativeLibrary_getRunningTitleId([[maybe_unused]] JNIEnv* env,

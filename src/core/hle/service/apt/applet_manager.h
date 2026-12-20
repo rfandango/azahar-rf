@@ -436,6 +436,16 @@ public:
     };
     ResultVal<AppletInfo> GetAppletInfo(AppletId app_id);
 
+    /// The application that is in front, with its media type: none while the HOME Menu or a
+    /// system applet is
+    std::optional<std::pair<u64, FS::MediaType>> GetFrontApplication() const {
+        const auto& application = applet_slots[static_cast<std::size_t>(AppletSlot::Application)];
+        if (active_slot != AppletSlot::Application || !application.registered) {
+            return std::nullopt;
+        }
+        return std::make_pair(application.title_id, application.media_type);
+    }
+
     ApplicationJumpParameters GetApplicationJumpParameters() const {
         return app_jump_parameters;
     }

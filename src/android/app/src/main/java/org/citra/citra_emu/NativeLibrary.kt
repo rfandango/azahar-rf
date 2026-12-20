@@ -216,6 +216,15 @@ object NativeLibrary {
     external fun getRunningTitleId(): Long
 
     /**
+     * The title ID of the application that is in front: one the HOME Menu has started, or the one
+     * that was started. 0 while the HOME Menu or an applet is, or if nothing runs.
+     */
+    external fun getFrontApplicationTitleId(): Long
+
+    /** The file of that application, or "" */
+    external fun getFrontApplicationPath(): String
+
+    /**
      * Returns the performance stats for the current game
      */
     external fun getPerfStats(): DoubleArray
