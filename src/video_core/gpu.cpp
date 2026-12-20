@@ -522,6 +522,9 @@ void GPU::DecoderLoop() {
             }
             impl->pica.UseCommandListCopy(nullptr);
             impl->pica.UseCalledLists(nullptr, nullptr);
+            if (!next.snapshot_pages.empty()) {
+                impl->rasterizer->InvalidateOutdatedUploads();
+            }
             impl->memory.DropGpuSnapshot();
             frame_liveness->SetRunAheadSuppressed(false);
             impl->pica.SetRunAheadSuppressed(false);

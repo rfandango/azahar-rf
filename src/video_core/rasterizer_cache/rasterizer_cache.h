@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <cstring>
 #include <type_traits>
 #include <boost/container/small_vector.hpp>
 #include <boost/range/iterator_range.hpp>
@@ -2163,6 +2164,9 @@ void RasterizerCache<T>::UploadSurface(Surface& surface, SurfaceInterval interva
     const std::span<u8> upload_data{
         const_cast<u8*>(memory.GpuRead(load_info.addr, load_info.end - load_info.addr)),
         load_info.end - load_info.addr};
+    if (upload_data.data() != source_ptr.GetPtr()) {
+        uploads_from_copies.push_back(load_info.GetInterval());
+    }
     if (surface.keeps_etc_blocks) {
         TranscodeETC1(load_info, upload_data, staging.mapped);
     } else {
@@ -2220,6 +2224,9 @@ bool RasterizerCache<T>::UploadCustomSurface(SurfaceId surface_id, SurfaceInterv
     const std::span<u8> upload_data{
         const_cast<u8*>(memory.GpuRead(load_info.addr, load_info.end - load_info.addr)),
         load_info.end - load_info.addr};
+    if (upload_data.data() != source_ptr.GetPtr()) {
+        uploads_from_copies.push_back(load_info.GetInterval());
+    }
     const u64 hash = ComputeHash(load_info, upload_data);
 
     const u32 level = surface.LevelOf(load_info.addr);
@@ -2811,6 +2818,26 @@ void RasterizerCache<T>::InvalidateRegion(PAddr addr, u32 size, SurfaceId region
     for (const SurfaceId surface_id : remove_surfaces) {
         UnregisterSurface(surface_id);
     }
+}
+
+template <class T>
+void RasterizerCache<T>::InvalidateOutdatedUploads() {
+    for (const SurfaceInterval& interval : uploads_from_copies) {
+        const PAddr end = boost::icl::last_next(interval);
+        for (PAddr addr = boost::icl::first(interval); addr < end;) {
+            const PAddr next = std::min<PAddr>(
+                end, (addr & ~Memory::CITRA_PAGE_MASK) + Memory::CITRA_PAGE_SIZE);
+            const u32 size = next - addr;
+            // (What the command has drawn there since is newer than both)
+            if (!HoldsNewer(addr, size) &&
+                std::memcmp(memory.GpuRead(addr, size), memory.GetPhysicalPointer(addr), size) !=
+                    0) {
+                InvalidateRegion(addr, size);
+            }
+            addr = next;
+        }
+    }
+    uploads_from_copies.clear();
 }
 
 template <class T>

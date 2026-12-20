@@ -2287,6 +2287,12 @@ void RasterizerVulkan::FlushAll() {
     res_cache.FlushAll();
 }
 
+void RasterizerVulkan::InvalidateOutdatedUploads() {
+    CHECKED_GPU_SIDE("RasterizerVulkan::InvalidateOutdatedUploads");
+    bound_target.valid = false;
+    res_cache.InvalidateOutdatedUploads();
+}
+
 void RasterizerVulkan::SubmitPendingWork() {
     // For the GPU to have something to do early, and something more when that is done. While it
     // has both, what is recorded by now is kept, and what comes next for the same target goes on
