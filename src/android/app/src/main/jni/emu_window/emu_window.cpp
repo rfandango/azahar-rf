@@ -47,6 +47,8 @@
 #include "video_core/gpu.h"
 #include "video_core/renderer_base.h"
 
+extern "C" void Java_org_citra_citra_1emu_NativeLibrary_reloadSettings(JNIEnv* env, jobject obj);
+
 bool EmuWindow_Android::OnSurfaceChanged(ANativeWindow* surface) {
     int temp_width = (surface == nullptr) ? 0 : ANativeWindow_getWidth(surface);
     int temp_height = (surface == nullptr) ? 0 : ANativeWindow_getHeight(surface);
@@ -589,13 +591,8 @@ void PollReloadSettingsRequest() {
     if (request > 0) {
         LOG_INFO(Frontend, "Reading the settings files and applying them on request");
         std::thread([] {
-            auto& system = Core::System::GetInstance();
-            u64 program_id{};
-            if (system.IsPoweredOn()) {
-                system.GetAppLoader().ReadProgramId(program_id);
-            }
-            Config config(program_id);
-            system.ApplySettings();
+            // As the app does: with the settings of a game started from the HOME Menu
+            Java_org_citra_citra_1emu_NativeLibrary_reloadSettings(nullptr, nullptr);
             LOG_INFO(Frontend, "Settings files read and applied");
         }).detach();
     }

@@ -52,6 +52,7 @@ class ArchiveManager;
 
 namespace Kernel {
 class KernelSystem;
+class Process;
 struct New3dsHwCapabilities;
 enum class MemoryMode : u8;
 } // namespace Kernel
@@ -476,6 +477,22 @@ public:
         }
     }
 
+    /// The frontend loads the settings of a title the HOME Menu is about to start: called with
+    /// its title ID and media type before its process is made. False if the frontend starts the
+    /// title on its own instead, as it needs settings that only a new emulation can take.
+    void RegisterApplicationStarting(const std::function<bool(u64, u8)>& func) {
+        application_starting_func = func;
+    }
+
+    /// Runs the cheats and uses the custom textures of the process that took the GPU, where it is
+    /// an application or the program booted (the HOME Menu): a game started from the HOME Menu
+    /// has its own, and the HOME Menu has its own again when it is gone back to
+    void FollowTitle(const Kernel::Process& process);
+
+    bool NoteApplicationStarting(u64 title_id, u8 media_type) {
+        return !application_starting_func || application_starting_func(title_id, media_type);
+    }
+
     void RegisterInfoLEDColorChanged(const std::function<void()>& func) {
         info_led_color_changed = func;
     }
@@ -656,6 +673,8 @@ private:
     std::string m_chainloadpath;
     std::optional<u8> m_mem_mode;
     u64 title_id;
+    /// The title FollowTitle last followed
+    u64 followed_title_id = 0;
 
     std::atomic<bool> has_pending_signal{false};
     std::mutex signal_mutex;
@@ -666,6 +685,7 @@ private:
     bool mic_permission_granted = false;
 
     std::function<void(bool)> on_init_callback;
+    std::function<bool(u64, u8)> application_starting_func;
 
     boost::optional<Service::APT::DeliverArg> restore_deliver_arg;
     boost::optional<Service::APT::SysMenuArg> restore_sys_menu_arg;

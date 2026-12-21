@@ -269,9 +269,15 @@ class EmulationActivity : AppCompatActivity() {
             showAnime4kDialog()
         }
 
-        // The display at the emulated one's rate: 60 Hz as set in onCreate, 120 Hz where the
-        // game's built-in frame-rate mod has the emulated display refresh twice as often: left
-        // at 60 Hz, a 120 Hz screen showed only every other image
+        applyModRefreshRate(gameId)
+    }
+
+    /**
+     * The display at the emulated one's rate: 60 Hz as set in onCreate, 120 Hz where the game's
+     * built-in frame-rate mod has the emulated display refresh twice as often: left at 60 Hz, a
+     * 120 Hz screen showed only every other image. Again for a game started from the HOME Menu.
+     */
+    fun applyModRefreshRate(gameId: String?) {
         val mods = BundledMods.chosen(
             this,
             gameId,

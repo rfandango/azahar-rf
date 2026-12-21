@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.DialogInterface
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.Uri
 import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.os.BatteryManager
@@ -37,6 +38,7 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.coordinatorlayout.widget.CoordinatorLayout
 import androidx.core.content.res.ResourcesCompat
+import androidx.core.net.toUri
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.get
@@ -56,7 +58,9 @@ import com.google.android.material.slider.Slider
 import java.io.File
 import kotlin.math.roundToInt
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.citra.citra_emu.CitraApplication
 import org.citra.citra_emu.EmulationNavigationDirections
 import org.citra.citra_emu.NativeLibrary
@@ -67,6 +71,7 @@ import org.citra.citra_emu.databinding.DialogLatencySettingsBinding
 import org.citra.citra_emu.databinding.DialogScreenUpscalingBinding
 import org.citra.citra_emu.databinding.DialogSliderBinding
 import org.citra.citra_emu.databinding.FragmentEmulationBinding
+import org.citra.citra_emu.model.GameInfo
 import org.citra.citra_emu.display.PortraitScreenLayout
 import org.citra.citra_emu.display.ScreenAdjustmentUtil
 import org.citra.citra_emu.display.ScreenLayout
@@ -118,6 +123,16 @@ class EmulationFragment :
 
     // Only used if a game is passed through intent on google play variant
     private var gameFd: Int? = null
+
+    /** The application in front, as the menu shows it: 0 for the one that was started */
+    private var frontTitleId = 0L
+    private val frontApplicationWatcher = object : Runnable {
+        override fun run() {
+            updateFrontApplication()
+            updateSettingsTitle()
+            perfStatsUpdateHandler.postDelayed(this, FRONT_APPLICATION_INTERVAL_MS)
+        }
+    }
 
     private var pendingStartupLoadNotice: Boolean = false
 
@@ -292,14 +307,7 @@ class EmulationFragment :
             )
         }
 
-        binding.inGameMenu.getHeaderView(0).apply {
-            val titleView = findViewById<TextView>(R.id.text_game_title)
-            val iconView = findViewById<ImageView>(R.id.game_icon)
-
-            titleView.text = game.title
-
-            GameIconUtils.loadGameIcon(requireActivity(), game, iconView)
-        }
+        showInMenu(game)
 
         binding.inGameMenu.setNavigationItemSelectedListener {
             when (it.itemId) {
@@ -402,7 +410,7 @@ class EmulationFragment :
 
                 R.id.menu_cheats -> {
                     val action = EmulationNavigationDirections
-                        .actionGlobalCheatsActivity(NativeLibrary.getRunningTitleId())
+                        .actionGlobalCheatsActivity(currentTitleId())
                     binding.root.findNavController().navigate(action)
                     true
                 }
@@ -419,14 +427,14 @@ class EmulationFragment :
                 }
 
                 R.id.menu_application_settings -> {
-                    val titleId = NativeLibrary.getRunningTitleId()
+                    val titleId = currentTitleId()
 
                     val gameId = String.format("%016X", titleId)
                     SettingsActivity.launch(
                         requireContext(),
                         SettingsFile.FILE_NAME_CONFIG,
                         gameId,
-                        game.title
+                        frontTitle ?: game.title
                     )
 
                     true
@@ -558,9 +566,133 @@ class EmulationFragment :
         }
     }
 
+    /** The name of the application in front, where it is another than the one started */
+    private var frontTitle: String? = null
+
+    /** The title ID that the menu's entries for a game are for: the application in front */
+    private fun currentTitleId(): Long =
+        if (frontTitleId != 0L) frontTitleId else NativeLibrary.getRunningTitleId()
+
+    private fun showInMenu(shown: Game) {
+        binding.inGameMenu.getHeaderView(0).apply {
+            findViewById<TextView>(R.id.text_game_title).text = shown.title
+            GameIconUtils.loadGameIcon(
+                requireActivity(),
+                shown,
+                findViewById<ImageView>(R.id.game_icon)
+            )
+        }
+    }
+
+    /**
+     * Follows the application in front: a game started from the HOME Menu gets the menu's header,
+     * its settings and cheats, and the play time
+     */
+    private fun updateFrontApplication() {
+        if (!NativeLibrary.isRunning()) {
+            return
+        }
+        var titleId = NativeLibrary.getFrontApplicationTitleId()
+        if (titleId == game.titleId) {
+            titleId = 0L
+        }
+        if (titleId == frontTitleId) {
+            return
+        }
+        frontTitleId = titleId
+        val path = if (titleId != 0L) NativeLibrary.getFrontApplicationPath() else ""
+        viewLifecycleOwner.lifecycleScope.launch {
+            val front = if (path.isEmpty()) {
+                null
+            } else {
+                withContext(Dispatchers.IO) { gameOf(path, titleId) }
+            }
+            if (frontTitleId != titleId || _binding == null) {
+                return@launch
+            }
+            frontTitle = front?.title
+            showInMenu(front ?: game)
+            Log.info("[EmulationFragment] In front: ${front?.title ?: game.title}")
+        }
+        if (emulationState.isRunning) {
+            NativeLibrary.playTimeManagerStop()
+            NativeLibrary.playTimeManagerStart(if (titleId != 0L) titleId else game.titleId)
+        }
+    }
+
+    /** The application whose settings are in use: 0 for the one that was started */
+    private var settingsTitleId = 0L
+
+    /**
+     * A game started from the HOME Menu has its own settings while it is in front: the HOME
+     * Menu's (or the global ones) are in use while the HOME Menu is
+     */
+    private fun updateSettingsTitle() {
+        if (!NativeLibrary.isRunning()) {
+            return
+        }
+        val restartTitleId = NativeLibrary.takeRestartTitleId()
+        if (restartTitleId != 0L) {
+            startOnItsOwn(restartTitleId, NativeLibrary.getRestartTitlePath(restartTitleId))
+            return
+        }
+        val titleId = NativeLibrary.getSettingsTitleId()
+        if (titleId == settingsTitleId) {
+            return
+        }
+        settingsTitleId = titleId
+        val ownTitleId = if (titleId != 0L) titleId else game.titleId
+        val gameId = if (ownTitleId != 0L) String.format("%016X", ownTitleId) else null
+        val settings = CitraSettings.activeSettings
+        if (settings.gameId != gameId) {
+            settings.changeToGlobalContext()
+            if (gameId != null) {
+                SettingsFile.loadCustomSettings(settings, gameId)
+            }
+        }
+        NativeLibrary.reloadSettings()
+        emulationActivity.applyOrientationSettings()
+        emulationActivity.applyModRefreshRate(gameId)
+        updateStatsPosition(settings.get(IntSetting.PERFORMANCE_OVERLAY_POSITION))
+        Log.info("[EmulationFragment] Settings of ${gameId ?: "the HOME Menu"} in use")
+    }
+
+    /** Starts a title in a new emulation, with all of its settings, as the library would */
+    private fun startOnItsOwn(titleId: Long, path: String) {
+        if (path.isEmpty()) {
+            Log.error("[EmulationFragment] No file for ${String.format("%016X", titleId)}")
+            return
+        }
+        Log.info("[EmulationFragment] Starting $path on its own, for its settings")
+        val uri = if (path.startsWith("/")) Uri.fromFile(File(path)) else path.toUri()
+        startActivity(
+            Intent(requireContext(), EmulationActivity::class.java).apply {
+                action = Intent.ACTION_VIEW
+                data = uri
+            }
+        )
+    }
+
+    private fun gameOf(path: String, titleId: Long): Game? {
+        val info = GameInfo(path)
+        if (!info.isValid()) {
+            return null
+        }
+        return Game(
+            valid = true,
+            title = info.getTitle(),
+            path = path,
+            titleId = titleId,
+            icon = info.getIcon(),
+            filename = path.substringAfterLast('/')
+        )
+    }
+
     override fun onResume() {
         super.onResume()
         if (!::emulationState.isInitialized) return
+        perfStatsUpdateHandler.removeCallbacks(frontApplicationWatcher)
+        perfStatsUpdateHandler.post(frontApplicationWatcher)
         if (NativeLibrary.isRunning()) {
             emulationState.unpause()
 
@@ -587,6 +719,7 @@ class EmulationFragment :
     }
 
     override fun onPause() {
+        perfStatsUpdateHandler.removeCallbacks(frontApplicationWatcher)
         if (NativeLibrary.isRunning()) {
             emulationState.pause()
         }
@@ -594,6 +727,7 @@ class EmulationFragment :
     }
 
     override fun onDestroyView() {
+        perfStatsUpdateHandler.removeCallbacks(frontApplicationWatcher)
         perfStatsUpdater?.let { perfStatsUpdateHandler.removeCallbacks(it) }
         perfStatsUpdater = null
         hitchOverlayUpdater?.let { perfStatsUpdateHandler.removeCallbacks(it) }
@@ -2109,5 +2243,6 @@ class EmulationFragment :
 
     companion object {
         private val perfStatsUpdateHandler = Handler(Looper.myLooper()!!)
+        private const val FRONT_APPLICATION_INTERVAL_MS = 1000L
     }
 }

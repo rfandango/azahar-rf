@@ -89,15 +89,24 @@ void CustomTexManager::FindCustomTextures() {
     if (textures_loaded) {
         return;
     }
+    FindCustomTextures(system.Kernel().GetCurrentProcess()->codeset->program_id);
+}
+
+void CustomTexManager::FindCustomTextures(u64 title_id) {
+    if (!titles_searched.insert(title_id).second) {
+        return;
+    }
     if (!workers) {
         CreateWorkers();
     }
 
-    const u64 title_id = system.Kernel().GetCurrentProcess()->codeset->program_id;
     const auto textures = GetTextures(title_id);
-    if (!ReadConfig(title_id)) {
-        use_new_hash = false;
-        skip_mipmap = true;
+    // (A title without a pack, the HOME Menu, leaves the options of one found before)
+    if (!textures.empty() || !textures_loaded) {
+        if (!ReadConfig(title_id)) {
+            use_new_hash = false;
+            skip_mipmap = true;
+        }
     }
 
     custom_textures.reserve(textures.size());

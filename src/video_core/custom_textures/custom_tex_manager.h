@@ -40,6 +40,10 @@ public:
     /// Searches the load directory assigned to program_id for any custom textures and loads them
     void FindCustomTextures();
 
+    /// The same for a title other than the current process's: one started from the HOME Menu.
+    /// The textures of titles found before stay, as the renderer may hold them.
+    void FindCustomTextures(u64 title_id);
+
     /// Reads the pack configuration file
     bool ReadConfig(u64 title_id, bool options_only = false);
 
@@ -89,6 +93,7 @@ private:
     std::list<AsyncUpload> async_uploads;
     std::unique_ptr<Common::ThreadWorker> workers;
     bool textures_loaded{false};
+    std::unordered_set<u64> titles_searched;
     bool async_custom_loading{true};
     bool skip_mipmap{false};
     bool flip_png_files{true};

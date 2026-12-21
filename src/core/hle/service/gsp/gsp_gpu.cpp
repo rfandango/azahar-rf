@@ -1174,6 +1174,7 @@ void GSP_GPU::ApplyPerProgramSettings(const Kernel::Process& process) {
 
 bool GSP_GPU::GrantGpuRight(u32 thread_id, u32 client_thread_id, const Kernel::Process& process) {
     ApplyPerProgramSettings(process);
+    system.FollowTitle(process);
 
     const u64 program_id = process.codeset->program_id;
     auto* const rasterizer = system.GPU().Renderer().Rasterizer();

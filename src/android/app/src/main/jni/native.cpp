@@ -47,6 +47,8 @@
 #include "core/frontend/applets/default_applets.h"
 #include "core/frontend/camera/factory.h"
 #include "core/hle/service/am/am.h"
+#include "core/hle/service/apt/applet_manager.h"
+#include "core/hle/service/apt/apt.h"
 #include "core/hle/service/fs/archive.h"
 #include "core/hle/service/nfc/nfc.h"
 #include "core/hw/unique_data.h"
@@ -117,6 +119,86 @@ jlong ptm_current_title_id = std::numeric_limits<jlong>::max(); // Arbitrary def
 std::atomic<bool> stop_run{true};
 std::atomic<bool> pause_emulation{false};
 std::atomic<int> startup_load_state_slot{-1};
+/// The application in front, for the frontend: its title ID (0 if there is none, as while the
+/// HOME Menu is) and its media type
+std::atomic<u64> front_application{0};
+std::atomic<u8> front_application_media{0};
+// The title whose own settings are in use: the application in front, 0 for the title that was
+// started (as when the HOME Menu is in front)
+std::atomic<u64> settings_title{0};
+// A title the HOME Menu starts, until it is in front
+u64 starting_application = 0;
+
+// The settings that are read as the emulation starts, which the settings screen does not let
+// change while it runs (their NOT_RUNTIME_EDITABLE): the settings of another title keep these
+#define RESTART_SETTINGS(X)                                                                         \
+    X(is_new_3ds) X(region_value) X(init_clock) X(init_time) X(use_cpu_jit)      \
+    X(async_shader_compilation) X(lle_applets) X(use_vsync) X(renderer_debug)                   \
+    X(shaders_accurate_mul) X(async_custom_loading) X(plugin_loader_enabled)                    \
+    X(allow_plugin_loader) X(deterministic_async_operations) X(delay_start_for_lle_modules)     \
+    X(stand_in_shaders) X(apply_region_free_patch) X(async_fs_operations)
+
+/// Reads the config again, keeping the values the emulation was started with where it cannot
+/// take others. Returns the names of those it would have taken others of.
+static std::string ReadConfigWhileRunning(u64 program_id) {
+    // This build has Vulkan only: a title's graphics API is no reason for a new emulation
+    const auto graphics_api = Settings::values.graphics_api.GetValue();
+#define SAVE_SETTING(name) const auto saved_##name = Settings::values.name.GetValue();
+    RESTART_SETTINGS(SAVE_SETTING)
+#undef SAVE_SETTING
+    Config cfg(program_id);
+    Settings::values.graphics_api.SetValue(graphics_api);
+    std::string differing;
+#define RESTORE_SETTING(name)                                                                     \
+    if (Settings::values.name.GetValue() != saved_##name) {                                        \
+        differing += differing.empty() ? #name : ", " #name;                                       \
+        Settings::values.name.SetValue(saved_##name);                                              \
+    }
+    RESTART_SETTINGS(RESTORE_SETTING)
+#undef RESTORE_SETTING
+    return differing;
+}
+
+// A title the HOME Menu was to start whose settings only a new emulation can take: the frontend
+// starts it on its own
+std::atomic<u64> restart_title{0};
+std::atomic<u8> restart_media{0};
+
+/// Puts the settings of a title the HOME Menu has started in use, or with 0 those of the title
+/// that was started, as a change of the settings during the emulation would
+static void UseSettingsOf(Core::System& system, u64 title_id) {
+    u64 program_id = title_id;
+    if (program_id == 0) {
+        system.GetAppLoader().ReadProgramId(program_id);
+    }
+    settings_title = title_id;
+    ReadConfigWhileRunning(program_id);
+    system.ApplySettings();
+    LOG_INFO(Frontend, "Settings of {:016X} in use", program_id);
+}
+
+/// Notes the application in front. Called on the emulation thread, which the APT state is of.
+static void NoteFrontApplication(Core::System& system) {
+    const auto apt = Service::APT::GetModule(system);
+    const auto front = apt ? apt->GetAppletManager()->GetFrontApplication() : std::nullopt;
+    front_application_media = front ? static_cast<u8>(front->second) : 0;
+    front_application = front ? front->first : 0;
+    u64 in_front = front ? front->first : 0;
+    u64 started = 0;
+    system.GetAppLoader().ReadProgramId(started);
+    if (in_front == started) {
+        in_front = 0;
+    }
+    if (in_front != 0) {
+        starting_application = 0;
+    } else {
+        in_front = starting_application;
+    }
+    // The HOME Menu in front, paused application behind it or none, has its own settings
+    if (in_front != settings_title) {
+        UseSettingsOf(system, in_front);
+    }
+}
 
 std::mutex paused_mutex;
 std::mutex running_mutex;
@@ -377,6 +459,21 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
 
     // Register microphone permission check
     system.RegisterMicPermissionCheck(&CheckMicPermission);
+    starting_application = 0;
+    restart_title = 0;
+    system.RegisterApplicationStarting([&system](u64 title_id, u8 media_type) {
+        if (const std::string differing = ReadConfigWhileRunning(title_id); !differing.empty()) {
+            LOG_INFO(Frontend, "{:016X} needs a new emulation for its settings: {}", title_id,
+                     differing);
+            UseSettingsOf(system, 0);
+            restart_media = media_type;
+            restart_title = title_id;
+            return false;
+        }
+        starting_application = title_id;
+        UseSettingsOf(system, title_id);
+        return true;
+    });
 
     // No PICA debugging on Android
     if (Settings::values.pica_debugging) {
@@ -408,6 +505,10 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
 
     system.FindCustomTextures();
 
+    // Nothing of the session before is in front or runs
+    front_application = 0;
+    front_application_media = 0;
+    settings_title = 0;
     stop_run = false;
     pause_emulation = false;
 
@@ -443,6 +544,7 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
         if (!pause_emulation) {
             const auto result = system.RunLoop();
             if (result == Core::System::ResultStatus::Success) {
+                NoteFrontApplication(system);
                 continue;
             }
             if (result == Core::System::ResultStatus::ShutdownRequested) {
@@ -1019,6 +1121,38 @@ jboolean Java_org_citra_citra_1emu_NativeLibrary_isRunning([[maybe_unused]] JNIE
     return static_cast<jboolean>(!stop_run);
 }
 
+jlong Java_org_citra_citra_1emu_NativeLibrary_getFrontApplicationTitleId(
+    [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj) {
+    return stop_run ? 0 : static_cast<jlong>(front_application.load());
+}
+
+jlong Java_org_citra_citra_1emu_NativeLibrary_getSettingsTitleId([[maybe_unused]] JNIEnv* env,
+                                                                 [[maybe_unused]] jobject obj) {
+    return stop_run ? 0 : static_cast<jlong>(settings_title.load());
+}
+
+jlong Java_org_citra_citra_1emu_NativeLibrary_takeRestartTitleId([[maybe_unused]] JNIEnv* env,
+                                                                 [[maybe_unused]] jobject obj) {
+    return static_cast<jlong>(restart_title.exchange(0));
+}
+
+jstring Java_org_citra_citra_1emu_NativeLibrary_getRestartTitlePath(JNIEnv* env,
+                                                                   [[maybe_unused]] jobject obj,
+                                                                   jlong title_id) {
+    const auto media_type = static_cast<Service::FS::MediaType>(restart_media.load());
+    return ToJString(env, Service::AM::GetTitleContentPath(media_type, static_cast<u64>(title_id)));
+}
+
+jstring Java_org_citra_citra_1emu_NativeLibrary_getFrontApplicationPath(
+    JNIEnv* env, [[maybe_unused]] jobject obj) {
+    const u64 title_id = front_application;
+    if (stop_run || title_id == 0) {
+        return ToJString(env, "");
+    }
+    const auto media_type = static_cast<Service::FS::MediaType>(front_application_media.load());
+    return ToJString(env, Service::AM::GetTitleContentPath(media_type, title_id));
+}
+
 jlong Java_org_citra_citra_1emu_NativeLibrary_getRunningTitleId([[maybe_unused]] JNIEnv* env,
                                                                 [[maybe_unused]] jobject obj) {
     u64 title_id{};
@@ -1154,7 +1288,15 @@ void Java_org_citra_citra_1emu_NativeLibrary_reloadSettings([[maybe_unused]] JNI
     if (system.IsPoweredOn()) {
         system.GetAppLoader().ReadProgramId(program_id);
     }
-    Config cfg(program_id);
+    // A title started from the HOME Menu has its own settings, while it runs
+    if (const u64 title = settings_title; title != 0 && !stop_run) {
+        program_id = title;
+    }
+    if (system.IsPoweredOn()) {
+        ReadConfigWhileRunning(program_id);
+    } else {
+        Config cfg(program_id);
+    }
     // Load game-specific settings overlay (if a game is running)
 
     if (multiplayer) {

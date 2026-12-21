@@ -50,6 +50,9 @@ public:
     /// Saves currently active cheats to file for the specified title id.
     void SaveCheatFile(u64 title_id) const;
 
+    /// Runs the cheats of another title, in another process: one started from the HOME Menu
+    void Follow(u64 title_id, u32 process_id);
+
     u32 GetConnectedPID() const {
         return process_id;
     }

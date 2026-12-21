@@ -891,6 +891,23 @@ std::unique_ptr<Dynarmic::A32::Jit> ARM_Dynarmic::MakeJit() {
 #endif
 #endif
 
+    // A table of code by address is 16 GiB of address space, and a recompiler can have three on
+    // every core. The HOME Menu, the applets and the system modules, which do little, do without:
+    // a game, the HOME Menu and an applet (the friend list over a game) did not fit in the 512 GiB
+    // of a host with 39-bit addresses.
+    if (current_page_table) {
+        for (const auto& process : system.Kernel().GetProcessList()) {
+            if (process->vm_manager.page_table != current_page_table || !process->codeset) {
+                continue;
+            }
+            const u32 category = static_cast<u32>(process->codeset->program_id >> 32);
+            if (category == 0x00040030 || category == 0x00040130) {
+                config.tables_of_code_by_address = false;
+            }
+            break;
+        }
+    }
+
     // Multi-process state
     config.processor_id = GetID();
     config.global_monitor = &exclusive_monitor.monitor;

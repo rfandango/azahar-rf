@@ -847,6 +847,7 @@ System::ResultStatus System::Load(Frontend::EmuWindow& emu_window, const std::st
 
     cheat_engine.LoadCheatFile(title_id);
     cheat_engine.Connect(process->process_id);
+    followed_title_id = title_id;
 
     perf_stats = std::make_unique<PerfStats>(title_id);
 
@@ -866,6 +867,31 @@ System::ResultStatus System::Load(Frontend::EmuWindow& emu_window, const std::st
     [[maybe_unused]] const PerfStats::Results result = GetAndResetPerfStats();
     perf_stats->BeginSystemFrame();
     return status;
+}
+
+void System::FollowTitle(const Kernel::Process& process) {
+    if (!process.codeset) {
+        return;
+    }
+    const u64 program_id = process.codeset->program_id;
+    const u32 category = static_cast<u32>(program_id >> 32);
+    const bool application = category == 0x00040000 || category == 0x00040002;
+    if ((!application && program_id != title_id) || program_id == followed_title_id) {
+        return;
+    }
+    followed_title_id = program_id;
+    LOG_INFO(Core, "Cheats and custom textures of {:016X} in use", program_id);
+    cheat_engine.Follow(program_id, process.process_id);
+    if (Settings::values.custom_textures || Settings::values.dump_textures) {
+        auto& gpu_ = GPU();
+        [[maybe_unused]] const auto idle = gpu_.WaitIdle();
+        if (Settings::values.dump_textures) {
+            custom_tex_manager->PrepareDumping(program_id);
+        }
+        if (Settings::values.custom_textures) {
+            custom_tex_manager->FindCustomTextures(program_id);
+        }
+    }
 }
 
 void System::FindCustomTextures() {
@@ -1573,6 +1599,8 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
                 if (process) {
                     gpu->ApplyPerProgramSettings(process->codeset->program_id);
                     gpu->Renderer().Rasterizer()->SwitchDiskResources(process->codeset->program_id);
+                    followed_title_id = 0;
+                    FollowTitle(*process);
                 }
             }
         }

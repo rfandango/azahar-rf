@@ -216,6 +216,31 @@ object NativeLibrary {
     external fun getRunningTitleId(): Long
 
     /**
+     * The title ID of the application that is in front: one the HOME Menu has started, or the one
+     * that was started. 0 while the HOME Menu or an applet is, or if nothing runs.
+     */
+    external fun getFrontApplicationTitleId(): Long
+
+    /**
+     * The title ID whose own settings are in use: an application the HOME Menu has started while
+     * it is in front, 0 for the title that was started (the HOME Menu, as when it is in front)
+     */
+    external fun getSettingsTitleId(): Long
+
+    /**
+     * A title the HOME Menu was to start, which needs settings that only a new emulation can
+     * take (the graphics API, New 3DS mode…): to be started on its own. 0 if there is none; the
+     * request is taken with it.
+     */
+    external fun takeRestartTitleId(): Long
+
+    /** The file of the title [takeRestartTitleId] gave */
+    external fun getRestartTitlePath(titleId: Long): String
+
+    /** The file of that application, or "" */
+    external fun getFrontApplicationPath(): String
+
+    /**
      * Returns the performance stats for the current game
      */
     external fun getPerfStats(): DoubleArray

@@ -1427,6 +1427,11 @@ Result AppletManager::DoApplicationJump(const DeliverArg& arg) {
     }
 }
 
+void AppletManager::NoteApplicationStarting(u64 title_id, FS::MediaType media_type) {
+    start_in_new_emulation = !system.NoteApplicationStarting(ConvertTitleID(system, title_id),
+                                                              static_cast<u8>(media_type));
+}
+
 Result AppletManager::PrepareToStartApplication(u64 title_id, FS::MediaType media_type) {
     if (system.IsRunAheadSpeculating()) {
         system.NoteRunAheadSpeculationAbort();
@@ -1534,6 +1539,12 @@ Result AppletManager::StartApplication(const std::vector<u8>& parameter,
     // or not, it either launches NATIVE_FIRM if some internal state is set, or fails when calling
     // PM::LaunchTitle. We should research more about that.
     ASSERT_MSG(app_start_parameters, "Trying to start an application without preparing it first.");
+
+    if (std::exchange(start_in_new_emulation, false)) {
+        // The frontend starts it in a new emulation, with settings this one cannot take
+        app_start_parameters.reset();
+        return ResultSuccess;
+    }
 
     active_slot = AppletSlot::Application;
 

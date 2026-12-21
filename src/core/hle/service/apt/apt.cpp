@@ -688,6 +688,9 @@ void Module::APTInterface::PrepareToStartApplication(Kernel::HLERequestContext& 
     LOG_INFO(Service_APT, "called title_id={:#010X} media_type={} flags={:#010X}", title_id,
              media_type, flags);
 
+    // Its settings, which its mods are of, before its files are opened
+    apt->applet_manager->NoteApplicationStarting(title_id, media_type);
+
     IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
     rb.Push(apt->applet_manager->PrepareToStartApplication(title_id, media_type));
 }
