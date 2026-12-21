@@ -546,6 +546,14 @@ std::unique_ptr<FileUtil::IOFileBase> GetTitleContent(Service::FS::MediaType med
  * @param update set true if the incoming TMD should be used instead of the current TMD
  * @returns string path to the .app file
  */
+/**
+ * Before the HOME Menu boots: where the titles it is given are not those of its last boot (the
+ * camera applications hidden or shown again), deletes its cache of icons, which it then builds
+ * anew. It keeps an icon by the place of its title in the list, not by the title: titles that
+ * move up to where a hidden one was showed that one's icon (Mario Kart 7 with AR Games').
+ */
+void ForgetHomeMenuIconsIfTitlesChanged();
+
 std::string GetTitleContentPath(FS::MediaType media_type, u64 tid, std::size_t index = 0,
                                 bool update = false);
 

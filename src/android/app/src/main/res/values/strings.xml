@@ -191,6 +191,8 @@
     <string name="turbo_disabled_toast">Turbo Speed Disabled</string>
     <string name="swap_left_stick_dpad">Swap Left Stick and D-Pad</string>
     <string name="swap_left_stick_dpad_description">The D-pad of the controller moves the Circle Pad, and its left stick presses the D-Pad. On-screen controls stay as they are.</string>
+    <string name="back_button_home">Back Button Presses HOME</string>
+    <string name="back_button_home_description">The Back button of the device or a controller presses the HOME button. The on-screen Back button and the back gesture still open the menu.</string>
     <string name="left_stick_dpad_swapped_toast">Left Stick and D-Pad Swapped</string>
     <string name="left_stick_dpad_normal_toast">Left Stick and D-Pad Back to Normal</string>
     <string name="combo_button_settings">Configure Combo Button</string>
@@ -212,6 +214,8 @@
     <string name="setup_system_files_enter_address">Enter Artic Setup Tool address</string>
     <string name="setup_system_files_preparing">Preparing setup, please wait...</string>
     <string name="boot_home_menu">Boot the HOME Menu</string>
+    <string name="hide_home_card_slot">Hide the cartridge slot on the HOME Menu</string>
+    <string name="disable_home_camera">Disable the camera features of the HOME Menu (Camera, Face Raiders, AR Games, L + R)</string>
     <string name="show_home_apps">Show HOME menu apps in Applications list</string>
     <string name="run_system_setup">Run System Setup when the HOME Menu is launched</string>
     <string name="home_menu">HOME Menu</string>

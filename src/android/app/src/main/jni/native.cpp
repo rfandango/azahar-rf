@@ -43,6 +43,7 @@
 #include "common/trace_markers.h"
 #include "core/core.h"
 #include "core/file_sys/bundled_mods.h"
+#include "core/file_sys/home_menu_options.h"
 #include "core/heuristics/run_ahead_policy.h"
 #include "core/frontend/applets/default_applets.h"
 #include "core/frontend/camera/factory.h"
@@ -1546,6 +1547,15 @@ void JNICALL Java_org_citra_citra_1emu_NativeLibrary_setBundledModsRoot(JNIEnv* 
                                                                         [[maybe_unused]] jobject obj,
                                                                         jstring root) {
     FileSys::BundledMods::SetRoot(GetJString(env, root));
+}
+
+void JNICALL Java_org_citra_citra_1emu_NativeLibrary_setHomeMenuOptions(
+    [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj, jboolean hide_card_slot,
+    jboolean disable_camera) {
+    FileSys::HomeMenuOptions::Set({
+        .hide_card_slot = hide_card_slot != JNI_FALSE,
+        .disable_camera = disable_camera != JNI_FALSE,
+    });
 }
 
 jstring JNICALL Java_org_citra_citra_1emu_NativeLibrary_takeBundledModNotice(

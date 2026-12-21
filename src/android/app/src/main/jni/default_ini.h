@@ -87,6 +87,10 @@ static const char* android_config_default_file_content = (BOOST_HANA_STRING(R"(
 # 0 (default): Off, 1: On
 )") DECLARE_KEY(swap_left_stick_dpad) BOOST_HANA_STRING(R"(
 
+# Whether the Back button of a controller presses HOME. The on-screen Back still opens the menu.
+# 0 (default): Off, 1: On
+)") DECLARE_KEY(back_button_home) BOOST_HANA_STRING(R"(
+
 # Configuration strings for 3ds buttons and axes. On Android, all such strings use "engine:gamepad" once bound. Default unbound.
 )") DECLARE_KEY(button_a) BOOST_HANA_STRING(R"(
 )") DECLARE_KEY(button_b) BOOST_HANA_STRING(R"(

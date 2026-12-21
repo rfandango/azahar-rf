@@ -7,6 +7,7 @@ add_executable(tests
     core/core_timing.cpp
     core/file_sys/bundled_mods.cpp
     core/file_sys/cia_install.cpp
+    core/file_sys/home_menu_options.cpp
     core/file_sys/path_parser.cpp
     core/hle/kernel/hle_ipc.cpp
     core/memory/gpu_guard.cpp

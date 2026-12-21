@@ -4,6 +4,7 @@
 
 package org.citra.citra_emu.display
 
+import android.app.Activity
 import android.app.Presentation
 import android.content.Context
 import android.hardware.display.DisplayManager
@@ -11,10 +12,12 @@ import android.hardware.display.VirtualDisplay
 import android.os.Build
 import android.os.Bundle
 import android.view.Display
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.WindowManager
+import androidx.activity.ComponentActivity
 import org.citra.citra_emu.NativeLibrary
 import org.citra.citra_emu.features.settings.model.BooleanSetting
 import org.citra.citra_emu.features.settings.model.CitraSettings
@@ -206,10 +209,11 @@ class SecondaryDisplayPresentation(
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+        // Focusable: once this screen is touched, the buttons come here, and go to the game
+        val flags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
             WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
         window?.setFlags(flags, flags)
+        setCancelable(false)
 
         // Initialize SurfaceView
         surfaceView = SurfaceView(context)
@@ -276,6 +280,19 @@ class SecondaryDisplayPresentation(
         }
 
         setContentView(surfaceView) // Set SurfaceView as content
+    }
+
+    private val activity get() = parent.context as? Activity
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean =
+        activity?.dispatchKeyEvent(event) ?: super.dispatchKeyEvent(event)
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean =
+        activity?.dispatchGenericMotionEvent(event) ?: super.dispatchGenericMotionEvent(event)
+
+    @Deprecated("Back is handled by the activity")
+    override fun onBackPressed() {
+        (activity as? ComponentActivity)?.onBackPressedDispatcher?.onBackPressed()
     }
 
     // Publicly accessible method to get the SurfaceHolder

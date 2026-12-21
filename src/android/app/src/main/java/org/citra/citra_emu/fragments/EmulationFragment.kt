@@ -461,6 +461,9 @@ class EmulationFragment :
             viewLifecycleOwner,
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
+                    if ((requireActivity() as EmulationActivity).releaseBackHome()) {
+                        return
+                    }
                     if (!emulationViewModel.emulationStarted.value) {
                         return
                     }

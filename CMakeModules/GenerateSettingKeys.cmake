@@ -302,6 +302,7 @@ if (ANDROID)
         "enable_secondary_display"
         "combo_button_buttons"
         "swap_left_stick_dpad"
+        "back_button_home"
         "button_a"
         "button_b"
         "button_x"

@@ -171,6 +171,7 @@ object SettingKeys {
     external fun enable_secondary_display(): String
     external fun combo_button_buttons(): String
     external fun swap_left_stick_dpad(): String
+    external fun back_button_home(): String
 
     // Inputs
     external fun button_a(): String

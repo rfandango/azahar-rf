@@ -151,6 +151,22 @@ class SystemFilesFragment : Fragment() {
             gamesViewModel.setShouldSwapData(true)
         }
 
+        binding.switchHideCardSlot.isChecked =
+            preferences.getBoolean(CitraSettings.PREF_HIDE_HOME_CARD_SLOT, true)
+        binding.switchHideCardSlot.setOnCheckedChangeListener { _, isChecked ->
+            preferences.edit()
+                .putBoolean(CitraSettings.PREF_HIDE_HOME_CARD_SLOT, isChecked)
+                .apply()
+        }
+
+        binding.switchDisableHomeCamera.isChecked =
+            preferences.getBoolean(CitraSettings.PREF_DISABLE_HOME_CAMERA, false)
+        binding.switchDisableHomeCamera.setOnCheckedChangeListener { _, isChecked ->
+            preferences.edit()
+                .putBoolean(CitraSettings.PREF_DISABLE_HOME_CAMERA, isChecked)
+                .apply()
+        }
+
         binding.setupSystemFilesDescription?.apply {
             text = HtmlCompat.fromHtml(
                 context.getString(R.string.setup_system_files_preamble),

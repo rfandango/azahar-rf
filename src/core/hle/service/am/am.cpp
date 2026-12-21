@@ -23,6 +23,8 @@
 #include "core/core.h"
 #include "core/file_sys/certificate.h"
 #include "core/file_sys/errors.h"
+#include "core/file_sys/archive_extsavedata.h"
+#include "core/file_sys/home_menu_options.h"
 #include "core/file_sys/ncch_container.h"
 #include "core/file_sys/otp.h"
 #include "core/file_sys/seed_db.h"
@@ -1868,6 +1870,30 @@ std::unique_ptr<FileUtil::IOFileBase> GetTitleContent(Service::FS::MediaType med
     return std::make_unique<FileUtil::NullIOFile>();
 }
 
+void ForgetHomeMenuIconsIfTitlesChanged() {
+    const std::string titles =
+        fmt::format("camera hidden {}\n", FileSys::HomeMenuOptions::Get().disable_camera);
+    const std::string record =
+        FileUtil::GetUserPath(FileUtil::UserPath::ConfigDir) + "home_menu_titles.txt";
+    std::string before;
+    FileUtil::ReadFileToString(true, record, before);
+    if (before == titles) {
+        return;
+    }
+    // The HOME Menu's extdata of every region: 0x82 Japan, 0x8F America, 0x98 Europe, 0xA1
+    // China, 0xA9 Korea, 0xB1 Taiwan
+    const std::string sdmc = FileUtil::GetUserPath(FileUtil::UserPath::SDMCDir);
+    for (const u64 id : {0x82, 0x8F, 0x98, 0xA1, 0xA9, 0xB1}) {
+        const std::string user = FileSys::GetExtDataPathFromId(sdmc, id) + "user/";
+        for (const char* name : {"Cache.dat", "CacheD.dat"}) {
+            if (FileUtil::Exists(user + name) && FileUtil::Delete(user + name)) {
+                LOG_INFO(Service_AM, "The HOME Menu's titles changed: deleted {}{}", user, name);
+            }
+        }
+    }
+    FileUtil::WriteStringToFile(true, record, titles);
+}
+
 std::string GetTitleContentPath(Service::FS::MediaType media_type, u64 tid, std::size_t index,
                                 bool update) {
 
@@ -2040,6 +2066,7 @@ void Module::ScanForTitlesImpl(Service::FS::MediaType media_type) {
             }
         }
     } else {
+        const bool hide_camera = FileSys::HomeMenuOptions::Get().disable_camera;
         std::string title_path = GetMediaTitlePath(media_type);
 
         FileUtil::FSTEntry entries;
@@ -2056,6 +2083,10 @@ void Module::ScanForTitlesImpl(Service::FS::MediaType media_type) {
 
                 if (tid_string.length() == TITLE_ID_VALID_LENGTH) {
                     const u64 tid = std::stoull(tid_string, nullptr, 16);
+
+                    if (hide_camera && FileSys::HomeMenuOptions::IsCameraApplication(tid)) {
+                        continue;
+                    }
 
                     if (tid & TWL_TITLE_ID_FLAG) {
                         // TODO(PabloMK7) Move to TWL Nand, for now only check that

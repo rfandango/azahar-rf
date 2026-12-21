@@ -27,6 +27,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.navigation.NavOptions
 import androidx.navigation.fragment.NavHostFragment
+import androidx.preference.PreferenceManager
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import org.citra.citra_emu.NativeLibrary
 import org.citra.citra_emu.R
@@ -70,6 +71,9 @@ class EmulationActivity : AppCompatActivity() {
     private lateinit var screenAdjustmentUtil: ScreenAdjustmentUtil
     private lateinit var gamepadEventHandler: GamepadEventHandler
     lateinit var secondaryDisplayManager: SecondaryDisplay
+
+    // The controller whose Back press holds HOME down
+    private var backHomeDevice: String? = null
 
     private val onShutdown = Runnable {
         if (intent.getBooleanExtra("launchedFromShortcut", false)) {
@@ -139,6 +143,12 @@ class EmulationActivity : AppCompatActivity() {
         secondaryDisplayManager.updateDisplay()
 
         NativeLibrary.initMultiplayer()
+
+        val preferences = PreferenceManager.getDefaultSharedPreferences(applicationContext)
+        NativeLibrary.setHomeMenuOptions(
+            preferences.getBoolean(CitraSettings.PREF_HIDE_HOME_CARD_SLOT, true),
+            preferences.getBoolean(CitraSettings.PREF_DISABLE_HOME_CAMERA, false)
+        )
 
         binding = ActivityEmulationBinding.inflate(layoutInflater)
         gamepadEventHandler = GamepadEventHandler(screenAdjustmentUtil, this)
@@ -450,6 +460,20 @@ class EmulationActivity : AppCompatActivity() {
             return super.dispatchKeyEvent(event)
         }
 
+        if (event.keyCode == KeyEvent.KEYCODE_BACK && isBackButtonHome(event)) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                backHomeDevice = event.device.descriptor
+                NativeLibrary.onGamePadEvent(
+                    event.device.descriptor,
+                    NativeLibrary.ButtonType.BUTTON_HOME,
+                    NativeLibrary.ButtonState.PRESSED
+                )
+            } else if (event.action == KeyEvent.ACTION_UP) {
+                releaseBackHome()
+            }
+            return true
+        }
+
         when (event.action) {
             KeyEvent.ACTION_DOWN -> {
                 // On some devices, the back gesture / button press is not intercepted by androidx
@@ -475,6 +499,41 @@ class EmulationActivity : AppCompatActivity() {
             }
         }
     }
+
+    /**
+     * Releases HOME if a Back press pressed it. Since Android 13 the release of Back is not a key
+     * event: it comes as a back callback, which asks this first so as not to open the menu.
+     */
+    fun releaseBackHome(): Boolean {
+        val device = backHomeDevice ?: return false
+        backHomeDevice = null
+        NativeLibrary.onGamePadEvent(
+            device,
+            NativeLibrary.ButtonType.BUTTON_HOME,
+            NativeLibrary.ButtonState.RELEASED
+        )
+        return true
+    }
+
+    /**
+     * Whether this Back press is to press HOME: it comes from a button (the on-screen Back has no
+     * real device), and the setting asks for it. A hotkey combination keeps the button for itself.
+     * Only where the HOME Menu was booted: a game started on its own has no HOME Menu to go to,
+     * and Back opens the quick access menu there.
+     */
+    private fun isBackButtonHome(event: KeyEvent): Boolean {
+        val device = event.device ?: return false
+        if (device.isVirtual || gamepadEventHandler.hotkeyIsPressed) {
+            return false
+        }
+        return CitraSettings.activeSettings.get(BooleanSetting.BACK_BUTTON_HOME) &&
+            isHomeMenu(NativeLibrary.getRunningTitleId())
+    }
+
+    /** The HOME Menu of every region (0004003000008202, 8F02, 9802, A102, A902, B102) */
+    private fun isHomeMenu(titleId: Long): Boolean =
+        (titleId ushr 32) == 0x00040030L &&
+            (titleId and 0xFFFFFFFFL) in longArrayOf(0x8202, 0x8F02, 0x9802, 0xA102, 0xA902, 0xB102)
 
     private fun onAmiiboSelected(selectedFile: String) {
         val success = NativeLibrary.loadAmiibo(selectedFile)

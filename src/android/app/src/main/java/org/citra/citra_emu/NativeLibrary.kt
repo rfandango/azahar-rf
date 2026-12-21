@@ -819,6 +819,9 @@ object NativeLibrary {
         NetPlayManager.clearChat()
     }
 
+    /** What to leave out of the HOME Menu, from the next start of a title on */
+    external fun setHomeMenuOptions(hideCardSlot: Boolean, disableCamera: Boolean)
+
     external fun initMultiplayer()
 
     @Keep

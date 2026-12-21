@@ -902,6 +902,17 @@ class SettingsFragmentPresenter(
             add(
                 SwitchSetting(
                     editingSettings,
+                    BooleanSetting.BACK_BUTTON_HOME,
+                    R.string.back_button_home,
+                    R.string.back_button_home_description,
+                    BooleanSetting.BACK_BUTTON_HOME.key,
+                    BooleanSetting.BACK_BUTTON_HOME.defaultValue
+                )
+            )
+
+            add(
+                SwitchSetting(
+                    editingSettings,
                     BooleanSetting.USE_ARTIC_BASE_CONTROLLER,
                     R.string.use_artic_base_controller,
                     R.string.use_artic_base_controller_description,

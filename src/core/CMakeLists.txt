@@ -87,6 +87,8 @@ add_library(citra_core STATIC EXCLUDE_FROM_ALL
     file_sys/file_backend.h
     file_sys/delay_generator.cpp
     file_sys/delay_generator.h
+    file_sys/home_menu_options.cpp
+    file_sys/home_menu_options.h
     file_sys/ivfc_archive.cpp
     file_sys/ivfc_archive.h
     file_sys/layered_fs.cpp

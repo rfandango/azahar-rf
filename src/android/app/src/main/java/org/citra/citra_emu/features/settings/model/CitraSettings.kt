@@ -172,6 +172,8 @@ class CitraSettings {
         const val PREF_THEME_MODE = "ThemeMode"
         const val PREF_BLACK_BACKGROUNDS = "BlackBackgrounds"
         const val PREF_SHOW_HOME_APPS = "ShowHomeApps"
+        const val PREF_HIDE_HOME_CARD_SLOT = "HideHomeMenuCardSlot"
+        const val PREF_DISABLE_HOME_CAMERA = "DisableHomeMenuCamera"
         const val PREF_STATIC_THEME_COLOR = "StaticThemeColor"
 
         private val configFileSectionsMap: MutableMap<String, List<String>> = HashMap()
