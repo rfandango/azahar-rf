@@ -514,7 +514,7 @@ public:
     /// True while executing a speculative Run-Ahead frame (side effects like disk writes or
     /// VMA remaps must defer/abort speculation rather than committing irreversible state).
     bool IsRunAheadSpeculating() const {
-        return run_ahead.IsSpeculating();
+        return run_ahead.MustLeaveOutSideEffects();
     }
 
     /// True whenever Run-Ahead is actively engaged (speculating or replaying canonical).
@@ -522,8 +522,8 @@ public:
         return run_ahead.IsActive();
     }
 
-    /// Marks the active speculative Run-Ahead frame as aborted so the frame boundary forces a
-    /// clean rollback and canonical re-execution.
+    /// Marks the active speculative Run-Ahead frame as aborted and stops the game: the frame is
+    /// rolled back and executed canonically before the game acts on the result it was given.
     void NoteRunAheadSpeculationAbort() {
         run_ahead.NoteSpeculationAbort();
     }
@@ -553,6 +553,10 @@ private:
 
     /// Reschedule the core emulation
     void Reschedule();
+
+    /// Lets emulated time pass without running the game, for as long as Run-Ahead waits for file
+    /// operations to finish before it can roll back.
+    void PassTimeWithoutGame();
 
     /// Registers the bundle being run, if any, and scans the installed titles in AM. Done at boot
     /// and after a savestate load, which creates AM again.

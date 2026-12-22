@@ -319,7 +319,7 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
 
     if (save_state_request_status == SaveStateStatus::LOADING && kernel.get() &&
         !kernel->AreAsyncOperationsPending()) {
-        run_ahead.Disengage();
+        run_ahead.DisengageForSaveState();
         const u32 slot = save_state_slot;
         save_state_request_status = SaveStateStatus::NONE;
         LOG_INFO(Core, "Begin load of slot {}", slot);
@@ -335,7 +335,7 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
         return ResultStatus::Success;
     } else if (save_state_request_status == SaveStateStatus::SAVING && kernel.get() &&
                !kernel->AreAsyncOperationsPending()) {
-        run_ahead.Disengage();
+        run_ahead.DisengageForSaveState();
         save_state_request_status = SaveStateStatus::NONE;
         const u32 slot = save_state_slot;
         LOG_INFO(Core, "Begin save to slot {}", slot);
@@ -360,6 +360,10 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
 
     if (run_ahead.IsBoundaryPending()) {
         run_ahead.ProcessBoundary();
+        if (run_ahead.IsStopRequested()) {
+            PassTimeWithoutGame();
+            return status;
+        }
     }
 
     // All cores should have executed the same amount of ticks. If this is not the case an event was
@@ -448,6 +452,10 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
                 static_cast<u32>(best_busy_core->GetID()), false, thread_id, thread_priority,
                 best_busy_core->GetTimer().GetTicks() - start_ticks);
             if (status != ResultStatus::Success) {
+                return status;
+            }
+            if (run_ahead.IsStopRequested()) {
+                // The other cores must not run on with what this one was told either
                 return status;
             }
             Reschedule();
@@ -601,6 +609,10 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
             if (status != ResultStatus::Success) {
                 return status;
             }
+            if (run_ahead.IsStopRequested()) {
+                // The other cores must not run on with what this one was told either
+                return status;
+            }
             Reschedule();
         }
 
@@ -627,6 +639,22 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
     }
 
     return status;
+}
+
+void System::PassTimeWithoutGame() {
+    s64 slice = Timing::MAX_SLICE_LENGTH;
+    for (auto& cpu_core : cpu_cores) {
+        running_core = cpu_core.get();
+        kernel->SetRunningCPU(running_core);
+        auto& timer = cpu_core->GetTimer();
+        timer.Advance();
+        slice = std::min<s64>(slice, timer.GetMaxSliceLength());
+    }
+    for (auto& cpu_core : cpu_cores) {
+        auto& timer = cpu_core->GetTimer();
+        timer.SetNextSlice(slice);
+        timer.Idle();
+    }
 }
 
 void System::ProcessPendingWork() {

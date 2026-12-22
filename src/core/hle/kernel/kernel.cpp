@@ -278,8 +278,8 @@ void KernelSystem::PrepareForRunAheadRestore() {
     if (timer_manager) {
         timer_manager->timer_callback_table.clear();
     }
-    config_mem_handler.reset();
-    shared_page_handler.reset();
+    // config_mem_handler and shared_page_handler stay: the preserved page tables and VMAs point
+    // into them, so their contents are restored in place.
     current_cpu = nullptr;
     next_object_id = 0;
     next_process_id = 10;
@@ -305,8 +305,15 @@ void KernelSystem::serialize(Archive& ar, const unsigned int) {
     for (auto& thread_manager : thread_managers) {
         ar&* thread_manager.get();
     }
-    ar & config_mem_handler;
-    ar & shared_page_handler;
+    if (memory.IsRunAheadCheckpointMode()) {
+        // Page tables and VMAs are kept across a rollback and point into these two objects.
+        // Replacing the objects would leave the game reading the old ones.
+        ar&* config_mem_handler.get();
+        ar&* shared_page_handler.get();
+    } else {
+        ar & config_mem_handler;
+        ar & shared_page_handler;
+    }
     ar & stored_processes;
     ar & next_thread_id;
     ar & memory_mode;

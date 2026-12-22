@@ -32,8 +32,15 @@ public:
     void NoteFrameBoundary();
 
     /// True when a VBlank boundary has been flagged and needs handling at the top of RunLoop.
+    /// Also true when a speculative frame has to be given up before its end.
     [[nodiscard]] bool IsBoundaryPending() const noexcept {
-        return boundary_pending;
+        return boundary_pending || IsStopRequested();
+    }
+
+    /// True once a speculative frame has given the game a made-up result (such as success for a
+    /// file it did not create). The game must not run on with it: the frame is rolled back at once.
+    [[nodiscard]] bool IsStopRequested() const noexcept {
+        return stop_requested.load(std::memory_order_acquire);
     }
 
     /// True whenever Run-Ahead is actively engaged (speculating or replaying canonical).
@@ -47,6 +54,13 @@ public:
         return phase == Phase::RunningSpeculative || phase == Phase::PrimingSpeculative;
     }
 
+    /// True when side effects have to be left out because the frame will be rolled back. Not so
+    /// once the undo log has overflowed: such a frame is kept, so what it does has to be done for
+    /// real.
+    [[nodiscard]] bool MustLeaveOutSideEffects() const {
+        return IsSpeculating() && !ram.Overflowed();
+    }
+
     /// Current active Run-Ahead frame depth (0 when idle/bypassed, 1 or 2 while engaged).
     [[nodiscard]] u32 ActiveDepth() const noexcept {
         return active_depth.load(std::memory_order_relaxed);
@@ -57,7 +71,8 @@ public:
         return adpf_work_floor_us.load(std::memory_order_relaxed);
     }
 
-    /// Marks the active speculative frame as aborted so the boundary forces a clean rollback.
+    /// Marks the active speculative frame as aborted and stops the game, so that the frame is
+    /// rolled back before the game can act on the result it was given.
     void NoteSpeculationAbort();
 
     /// Signals a process VMA / page-table mutation during speculation, requesting abort and full
@@ -69,6 +84,10 @@ public:
 
     /// Cleanly disengages Run-Ahead, committing speculative audio/RAM state if active.
     void Disengage(bool keep_audio_margin = false);
+
+    /// Disengages ahead of a save state. A speculative frame that left out a side effect (such as a
+    /// write to a save file) is rolled back first, so that the save state does not contain it.
+    void DisengageForSaveState();
 
     /// Full teardown on `System::Shutdown()`: disengages and releases all slabs/buffers/handles.
     void Reset();
@@ -89,6 +108,8 @@ private:
     [[nodiscard]] bool CaptureCheckpoint();
     [[nodiscard]] bool RestoreCheckpoint(bool keep_ram_armed = true);
     void RollbackAndDisengage(bool keep_audio_margin = false);
+    /// Whether the speculative frame left out a side effect and can still be rolled back
+    [[nodiscard]] bool MustRollBack() const;
     void ReleaseDynamicBuffers();
     void LogTelemetryIfDue();
 
@@ -119,6 +140,7 @@ private:
     std::vector<RunAheadRamDelta::RestoredPage> restored_pages;
     bool boundary_pending{false};
     std::atomic<bool> speculation_aborted{false};
+    std::atomic<bool> stop_requested{false};
     std::atomic<bool> vma_mutated{false};
     bool ram_configured{false};
     u64 last_ckpt_us{0};

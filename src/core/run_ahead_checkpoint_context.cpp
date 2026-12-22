@@ -45,7 +45,9 @@ u32 RunAheadCheckpointContext::AllocateDiskFileId() {
 }
 
 void RunAheadCheckpointContext::StashDiskFile(u32 id, std::unique_ptr<FileUtil::IOFile> io_file) {
-    if (id == 0 || !io_file) {
+    // A file the speculative frame closed is of no use after the rollback: leaving it out makes the
+    // restored DiskFile open it again by name.
+    if (id == 0 || !io_file || !io_file->IsOpen()) {
         return;
     }
     preserved_disk_files[id] = std::move(io_file);
