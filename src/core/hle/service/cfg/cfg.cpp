@@ -45,6 +45,8 @@ namespace Service::CFG {
 void Module::MoveConfigStateFrom(Module& other) {
     cfg_config_file_buffer = other.cfg_config_file_buffer;
     cfg_system_save_data_archive = std::move(other.cfg_system_save_data_archive);
+    mcu_data = other.mcu_data;
+    artic_client = other.artic_client;
 }
 
 template <class Archive>
@@ -1070,7 +1072,13 @@ Module::Module(Core::System& system_) : system(system_) {
     }
 }
 
-Module::Module(Core::System& system_, Service::DeserializeTag) : system(system_) {}
+Module::Module(Core::System& system_, Service::DeserializeTag) : system(system_) {
+    // The MCU data is not part of a save state. A Run-Ahead rollback hands it over from the
+    // previous module instead, see MoveConfigStateFrom.
+    if (!Core::RunAheadCheckpointContext::IsActive()) {
+        LoadMCUConfig();
+    }
+}
 
 Module::~Module() = default;
 

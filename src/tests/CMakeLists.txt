@@ -13,6 +13,7 @@ add_executable(tests
     core/memory/memory.cpp
     core/run_ahead_policy.cpp
     core/memory/vm_manager.cpp
+    core/savestate.cpp
     precompiled_headers.h
     audio_core/hle/hle.cpp
     audio_core/hle/source.cpp

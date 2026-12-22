@@ -131,17 +131,17 @@ public:
     /// Gets the system time in milliseconds since the year 1900.
     u64 GetSystemTimeSince1900() const;
 
-    /// Lightweight tag constructor used by Boost deserialization: skips `memset`,
-    /// `std::localtime()`, and initial `ScheduleEvent` because `serialize()` + `Core::Timing`
-    /// immediately populate all state.
+    /// Lightweight tag constructor used by Boost deserialization: skips `memset` and the initial
+    /// `ScheduleEvent` because `serialize()` + `Core::Timing` immediately populate that state.
+    /// `init_time` is not part of a save state, so it is worked out here as at boot.
     struct DeserializeTag {};
-    Handler(Core::Timing& timing, DeserializeTag);
+    Handler(Core::Timing& timing, DeserializeTag, u64 override_init_time);
 
 private:
     void UpdateTimeCallback(std::uintptr_t user_data, int cycles_late);
     Core::Timing& timing;
     Core::TimingEventType* update_time_event;
-    std::chrono::seconds init_time;
+    std::chrono::seconds init_time{};
 
     SharedPageDef shared_page;
 

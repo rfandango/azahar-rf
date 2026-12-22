@@ -84,6 +84,14 @@ private:
 };
 
 /**
+ * Decompresses a stream to its end without keeping any of it. Throws std::runtime_error if it is
+ * empty, damaged (by its content checksum) or cut short, or if the reader fails.
+ *
+ * @param reader As for ZstdIStreamBuf.
+ */
+void VerifyZstdStream(std::function<std::size_t(u8*, std::size_t)> reader);
+
+/**
  * Streaming Zstandard std::streambuf for zero-copy sequential serialization (e.g. save states).
  * Compresses everything written through it and forwards the compressed bytes to a sink in
  * bounded chunks, so the full uncompressed state is never held in memory. Pairs with

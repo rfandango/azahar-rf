@@ -661,7 +661,8 @@ public:
      */
     void SaveMacAddress();
 
-    /// Transfers the immutable 32 KiB CFG buffer and archive handle across Run-Ahead rollbacks.
+    /// Transfers the CFG buffer, archive handle and other state that checkpoints leave out across
+    /// Run-Ahead rollbacks.
     void MoveConfigStateFrom(Module& other);
 
 private:

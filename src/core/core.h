@@ -117,7 +117,9 @@ public:
         ShutdownRequested,           ///< Emulated program requested a system shutdown
         ErrorShaderCacheCrash,       ///< The emulator crashed the last time it built the disk
                                      ///< shader cache
-        ErrorUnknown                 ///< Any other error
+        ErrorUnknown,                ///< Any other error
+        ErrorSavestateUnrecoverable  ///< Loading a savestate failed after the running game was torn
+                                     ///< down: there is nothing left to go on with
     };
 
     explicit System();
@@ -644,6 +646,8 @@ private:
 
     SaveStateStatus save_state_status = SaveStateStatus::NONE;
     SaveStateStatus save_state_request_status = SaveStateStatus::NONE;
+    /// Set from when loading a state tears the running game down until the state is all there.
+    bool state_load_incomplete = false;
     u32 save_state_slot = 0;
     std::chrono::steady_clock::time_point save_state_request_time{};
 
@@ -655,7 +659,7 @@ private:
     std::string m_filepath;
     std::string m_chainloadpath;
     std::optional<u8> m_mem_mode;
-    u64 title_id;
+    u64 title_id = 0;
 
     std::atomic<bool> has_pending_signal{false};
     std::mutex signal_mutex;

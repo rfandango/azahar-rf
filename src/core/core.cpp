@@ -329,7 +329,8 @@ System::ResultStatus System::RunLoop(bool tight_loop) {
         } catch (const std::exception& e) {
             LOG_ERROR(Core, "Error loading: {}", e.what());
             status_details = e.what();
-            return ResultStatus::ErrorSavestate;
+            return state_load_incomplete ? ResultStatus::ErrorSavestateUnrecoverable
+                                         : ResultStatus::ErrorSavestate;
         }
         frame_limiter.WaitOnce();
         return ResultStatus::Success;
@@ -1267,6 +1268,7 @@ void System::Shutdown(bool is_deserializing) {
         custom_tex_manager.reset();
     }
     if (!is_deserializing) {
+        state_load_incomplete = false;
         lle_modules.clear();
 #ifdef ENABLE_GDBSTUB
         GDBStub::Shutdown();
@@ -1454,6 +1456,18 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
     } else {
         save_state_status = SaveStateStatus::SAVING;
     }
+    // Also when this throws: a status left at LOADING would have the next game boot without its
+    // services.
+    SCOPE_EXIT({ save_state_status = SaveStateStatus::NONE; });
+
+    // Before the running game is torn down for it
+    const bool hle_audio =
+        Archive::is_loading::value
+            ? Settings::values.audio_emulation.GetValue() == Settings::AudioEmulation::HLE
+            : dynamic_cast<AudioCore::DspHle*>(dsp_core.get()) != nullptr;
+    if (!hle_audio) {
+        throw std::runtime_error("LLE audio not supported for save states");
+    }
 
     u32 num_cores;
     if (Archive::is_saving::value) {
@@ -1477,12 +1491,16 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
     if (Archive::is_loading::value) {
         // When loading, we want to make sure any lingering state gets cleared out before we begin.
         // Shutdown, but persist host hardware objects (Vulkan, Cubeb, SharedBacking) when safe...
+        state_load_incomplete = true;
         Shutdown(true);
         t_shutdown = SteadyClock::now();
         reused_hw = memory != nullptr && gpu != nullptr;
 
-        [[maybe_unused]] const System::ResultStatus result =
+        const System::ResultStatus result =
             Init(*m_emu_window, m_secondary_window, mem_mode, num_cores);
+        if (result != ResultStatus::Success) {
+            throw std::runtime_error("Could not set the system up again for the save state");
+        }
         t_init = SteadyClock::now();
     }
 
@@ -1592,7 +1610,9 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
         ar & cheats_pid;
     }
 
-    save_state_status = SaveStateStatus::NONE;
+    if (Archive::is_loading::value) {
+        state_load_incomplete = false;
+    }
 }
 
 SERIALIZE_IMPL(System)

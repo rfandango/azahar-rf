@@ -272,23 +272,23 @@ void System::LoadState(u32 slot) {
         throw std::runtime_error("Invalid savestate");
     }
 
-    // Verify compressed payload starts with a valid ZSTD frame magic before tearing down System.
-    constexpr std::array<u8, 4> zstd_magic{0x28, 0xB5, 0x2F, 0xFD};
-    std::array<u8, 4> payload_magic{};
-    if (file.ReadBytes(payload_magic.data(), payload_magic.size()) != payload_magic.size() ||
-        payload_magic != zstd_magic || !file.Seek(static_cast<s64>(sizeof(header)), SEEK_SET)) {
-        throw std::runtime_error("Corrupted or truncated savestate payload");
+    const auto read_file = [&file](u8* dst, std::size_t len) -> std::size_t {
+        const std::size_t n = file.ReadBytes(dst, len);
+        if (!file.IsGood()) {
+            return std::numeric_limits<std::size_t>::max();
+        }
+        return n;
+    };
+
+    // Go through all of the payload, up to its checksum, before the running game is torn down for
+    // it. Only then can the game go on when the file turns out to be damaged.
+    Common::Compression::VerifyZstdStream(read_file);
+    if (!file.Seek(static_cast<s64>(sizeof(header)), SEEK_SET)) {
+        throw std::runtime_error("Could not read from file at " + path);
     }
 
-    const auto t_header = std::chrono::steady_clock::now();
-    Common::Compression::ZstdIStreamBuf zstd_buf{
-        [&file](u8* dst, std::size_t len) -> std::size_t {
-            const std::size_t n = file.ReadBytes(dst, len);
-            if (!file.IsGood()) {
-                return std::numeric_limits<std::size_t>::max();
-            }
-            return n;
-        }};
+    const auto t_verified = std::chrono::steady_clock::now();
+    Common::Compression::ZstdIStreamBuf zstd_buf{read_file};
     std::istream sstream{&zstd_buf};
     sstream.exceptions(std::ios_base::badbit);
 
@@ -301,12 +301,12 @@ void System::LoadState(u32 slot) {
     const auto t_done = std::chrono::steady_clock::now();
     const auto total_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(t_done - t0).count();
-    const auto header_ms =
-        std::chrono::duration_cast<std::chrono::milliseconds>(t_header - t0).count();
+    const auto verify_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(t_verified - t0).count();
     const auto deser_ms =
-        std::chrono::duration_cast<std::chrono::milliseconds>(t_done - t_header).count();
-    LOG_INFO(Core, "LoadState slot {} finished in {} ms (header {} ms, stream+restore {} ms)", slot,
-             total_ms, header_ms, deser_ms);
+        std::chrono::duration_cast<std::chrono::milliseconds>(t_done - t_verified).count();
+    LOG_INFO(Core, "LoadState slot {} finished in {} ms (verify {} ms, stream+restore {} ms)", slot,
+             total_ms, verify_ms, deser_ms);
 }
 
 std::vector<u8> System::SaveStateBuffer() const {

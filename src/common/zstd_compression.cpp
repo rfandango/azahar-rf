@@ -246,6 +246,18 @@ std::streamsize ZstdIStreamBuf::xsgetn(char* dst, std::streamsize count) {
     return total;
 }
 
+void VerifyZstdStream(std::function<std::size_t(u8*, std::size_t)> reader) {
+    ZstdIStreamBuf stream{std::move(reader)};
+    std::vector<char> scratch(1024 * 1024);
+    bool any = false;
+    while (stream.sgetn(scratch.data(), static_cast<std::streamsize>(scratch.size())) > 0) {
+        any = true;
+    }
+    if (!any) {
+        throw std::runtime_error("Empty ZSTD stream");
+    }
+}
+
 struct ZstdOStreamBuf::Impl {
     static constexpr std::size_t IN_BUF_SIZE = 128 * 1024;
     static constexpr std::size_t OUT_BUF_SIZE = 128 * 1024;

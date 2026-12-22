@@ -4209,6 +4209,13 @@ void GMainWindow::OnCoreError(Core::System::ResultStatus result, std::string det
         message = tr("The savestate could not be created or restored.<br/><br/>%1")
                       .arg(QString::fromStdString(details).toHtmlEscaped());
         error_severity_icon = QMessageBox::Icon::Warning;
+    } else if (result == Core::System::ResultStatus::ErrorSavestateUnrecoverable) {
+        title = tr("Save/load Error");
+        message = tr("The savestate could not be restored, and the game cannot continue from "
+                     "here. Start it again to keep playing.<br/><br/>%1")
+                      .arg(QString::fromStdString(details).toHtmlEscaped());
+        error_severity_icon = QMessageBox::Icon::Critical;
+        can_continue = false;
     } else if (result == Core::System::ResultStatus::ErrorArticDisconnected) {
         title = tr("Artic Server");
         message =

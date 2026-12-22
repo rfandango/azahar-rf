@@ -21,8 +21,9 @@ namespace boost::serialization {
 
 template <class Archive>
 void load_construct_data(Archive& ar, SharedPage::Handler* t, const unsigned int) {
-    ::new (t)
-        SharedPage::Handler(Core::System::GetInstance().CoreTiming(), SharedPage::Handler::DeserializeTag{});
+    auto& system = Core::System::GetInstance();
+    ::new (t) SharedPage::Handler(system.CoreTiming(), SharedPage::Handler::DeserializeTag{},
+                                  system.Movie().GetOverrideInitTime());
 }
 template void load_construct_data<iarchive>(iarchive& ar, SharedPage::Handler* t,
                                             const unsigned int);
@@ -95,7 +96,8 @@ Handler::Handler(Core::Timing& timing, u64 override_init_time) : timing(timing) 
     SetWifiState(WifiState::Internet);
 }
 
-Handler::Handler(Core::Timing& timing, DeserializeTag) : timing(timing) {
+Handler::Handler(Core::Timing& timing, DeserializeTag, u64 override_init_time)
+    : timing(timing), init_time(GetInitTime(override_init_time)) {
     using namespace std::placeholders;
     update_time_event = timing.RegisterEvent("SharedPage::UpdateTimeCallback",
                                              std::bind(&Handler::UpdateTimeCallback, this, _1, _2));
