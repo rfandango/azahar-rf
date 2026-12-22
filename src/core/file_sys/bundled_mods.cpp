@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <map>
 #include <utility>
 #include <cstring>
 #include <filesystem>
@@ -123,14 +124,15 @@ bool Overlap(const std::vector<Loader::BootCode::Stretch>& a,
     return false;
 }
 
-/// An IPS patch's records as (offset, the bytes written there) (as FileSys::Patch::ApplyIpsPatch
-/// reads it)
+/// An IPS patch's effective final bytes as non-overlapping (offset, bytes) runs (matching
+/// FileSys::Patch::ApplyIpsPatch, where later records overwrite earlier ones at the same offset)
 std::vector<std::pair<u32, std::string>> IpsBytes(const std::string& ips) {
     std::vector<std::pair<u32, std::string>> records;
     if (ips.size() < 8 || ips.compare(0, 5, "PATCH") != 0) {
         return records;
     }
     const auto byte = [&ips](std::size_t at) { return static_cast<u32>(static_cast<u8>(ips[at])); };
+    std::map<u32, char> flattened;
     std::size_t cursor = 5;
     while (cursor + 5 <= ips.size() && ips.compare(cursor, 3, "EOF") != 0) {
         const u32 offset = byte(cursor) << 16 | byte(cursor + 1) << 8 | byte(cursor + 2);
@@ -140,15 +142,28 @@ std::vector<std::pair<u32, std::string>> IpsBytes(const std::string& ips) {
             if (cursor + 8 > ips.size()) {
                 break;
             }
-            records.emplace_back(offset,
-                                 std::string(byte(cursor + 5) << 8 | byte(cursor + 6), ips[cursor + 7]));
+            const std::size_t count = byte(cursor + 5) << 8 | byte(cursor + 6);
+            const char fill = ips[cursor + 7];
+            for (std::size_t k = 0; k < count; k++) {
+                flattened[offset + static_cast<u32>(k)] = fill;
+            }
             cursor += 8;
         } else {
             if (cursor + 5 + length > ips.size()) {
                 break;
             }
-            records.emplace_back(offset, ips.substr(cursor + 5, length));
+            for (std::size_t k = 0; k < length; k++) {
+                flattened[offset + static_cast<u32>(k)] = ips[cursor + 5 + k];
+            }
             cursor += 5 + length;
+        }
+    }
+    for (const auto& [offset, ch] : flattened) {
+        if (!records.empty() &&
+            records.back().first + static_cast<u32>(records.back().second.size()) == offset) {
+            records.back().second.push_back(ch);
+        } else {
+            records.emplace_back(offset, std::string(1, ch));
         }
     }
     return records;

@@ -3,6 +3,8 @@
 // Refer to the LICENSE.txt file included.
 
 #include <algorithm>
+#include <cstring>
+#include <deque>
 
 #include <boost/serialization/array.hpp>
 #include <boost/serialization/base_object.hpp>
@@ -27,6 +29,8 @@
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/core_timing.h"
+#include "core/memory.h"
+#include "core/run_ahead_archive.h"
 
 using InterruptType = Service::DSP::InterruptType;
 
@@ -69,7 +73,7 @@ public:
     /// See DspInterface::ProduceFrameAhead. Audio thread, with the production mutex held.
     bool MixFrameAhead();
 
-    void PrepareForStateLoad();
+    void PrepareForStateLoad(bool reset_aac = true);
     void RebindTiming();
     void FinishStateLoad();
 
@@ -155,10 +159,23 @@ private:
     HLE::DspMemory backup_dsp_memory;
 
     DspHle& parent;
+    Memory::MemorySystem& memory;
     Core::Timing& core_timing;
     Core::TimingEventType* tick_event{};
 
     std::unique_ptr<HLE::DecoderBase> aac_decoder{};
+
+    /// Bounded replay cache for speculative AAC EncodeDecode packets during Run-Ahead so a
+    /// rolled-back packet replays its exact decoded PCM without double-feeding FAAD2's MDCT
+    /// overlap-add state. Untouched (zero cost) when Run-Ahead is inactive.
+    struct AacReplayEntry {
+        std::vector<u8> src_bytes;
+        HLE::BinaryMessage response{};
+        std::vector<u8> ch0_bytes;
+        std::vector<u8> ch1_bytes;
+    };
+    static constexpr std::size_t MAX_AAC_REPLAY_ENTRIES = 4;
+    std::deque<AacReplayEntry> aac_replay_cache;
 
     std::function<void(Service::DSP::InterruptType type, DspPipe pipe)> interrupt_handler{};
 
@@ -175,10 +192,44 @@ private:
         // interrupt_handler is reregistered when loading state from DSP_DSP
     }
     friend class boost::serialization::access;
+
+public:
+    void SaveRunAheadState(Core::RunAheadWriter& w) const {
+        w.WritePod(dsp_state);
+        for (const auto& pipe : pipe_data) {
+            w.WriteVectorPod(pipe);
+        }
+        w.WritePod(sleep_pending);
+        w.WritePod(sleep_reply_frames);
+        for (const auto& source : sources) {
+            source.SaveRunAhead(w);
+        }
+        mixers.SaveRunAhead(w);
+    }
+
+    bool LoadRunAheadState(Core::RunAheadReader& r) {
+        if (!r.ReadPod(dsp_state)) {
+            return false;
+        }
+        for (auto& pipe : pipe_data) {
+            if (!r.ReadVectorPod(pipe)) {
+                return false;
+            }
+        }
+        if (!r.ReadPod(sleep_pending) || !r.ReadPod(sleep_reply_frames)) {
+            return false;
+        }
+        for (auto& source : sources) {
+            if (!source.LoadRunAhead(r)) {
+                return false;
+            }
+        }
+        return mixers.LoadRunAhead(r);
+    }
 };
 
-DspHle::Impl::Impl(DspHle& parent_, Memory::MemorySystem& memory, Core::Timing& timing)
-    : parent(parent_), core_timing(timing) {
+DspHle::Impl::Impl(DspHle& parent_, Memory::MemorySystem& memory_, Core::Timing& timing)
+    : parent(parent_), memory(memory_), core_timing(timing) {
     dsp_memory = reinterpret_cast<HLE::DspMemory*>(memory.GetDspMemory(0));
     dsp_memory->raw_memory.fill(0);
 
@@ -338,7 +389,76 @@ void DspHle::Impl::PipeWrite(DspPipe pipe_number, std::span<const u8> buffer) {
             UNIMPLEMENTED();
             return;
         }
-        const HLE::BinaryMessage response = aac_decoder->ProcessRequest(request);
+        HLE::BinaryMessage response{};
+        const bool ra_audio = parent.IsRunAheadAudioActive();
+        bool served_from_cache = false;
+        if (!ra_audio) {
+            if (!aac_replay_cache.empty()) {
+                aac_replay_cache.clear();
+            }
+        } else if (request.header.cmd == HLE::DecoderCommand::Init ||
+                   request.header.cmd == HLE::DecoderCommand::Shutdown) {
+            aac_replay_cache.clear();
+        } else if (request.header.cmd == HLE::DecoderCommand::EncodeDecode) {
+            const u32 src_addr = request.decode_aac_request.src_addr;
+            const u32 src_size = request.decode_aac_request.size;
+            if (src_size > 0 && src_addr >= Memory::FCRAM_PADDR &&
+                src_addr + src_size <= Memory::FCRAM_PADDR + Memory::FCRAM_SIZE) {
+                const u8* src_ptr = memory.GetFCRAMPointer(src_addr - Memory::FCRAM_PADDR);
+                for (const auto& entry : aac_replay_cache) {
+                    if (entry.src_bytes.size() == src_size &&
+                        std::memcmp(entry.src_bytes.data(), src_ptr, src_size) == 0) {
+                        const auto write_ch = [&](u32 dst, const std::vector<u8>& bytes) {
+                            if (bytes.empty() || dst < Memory::FCRAM_PADDR ||
+                                dst + bytes.size() > Memory::FCRAM_PADDR + Memory::FCRAM_SIZE) {
+                                return;
+                            }
+                            memory.InvalidatePhysicalRegion(dst, static_cast<u32>(bytes.size()));
+                            std::memcpy(memory.GetFCRAMPointer(dst - Memory::FCRAM_PADDR),
+                                        bytes.data(), bytes.size());
+                        };
+                        write_ch(request.decode_aac_request.dst_addr_ch0, entry.ch0_bytes);
+                        write_ch(request.decode_aac_request.dst_addr_ch1, entry.ch1_bytes);
+                        response = entry.response;
+                        served_from_cache = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!served_from_cache) {
+            response = aac_decoder->ProcessRequest(request);
+            if (ra_audio && request.header.cmd == HLE::DecoderCommand::EncodeDecode) {
+                const u32 src_addr = request.decode_aac_request.src_addr;
+                const u32 src_size = request.decode_aac_request.size;
+                const u32 out_bytes = response.decode_aac_response.num_samples * sizeof(s16);
+                const u32 num_ch = response.decode_aac_response.num_channels;
+                if (src_size > 0 && out_bytes > 0 && src_addr >= Memory::FCRAM_PADDR &&
+                    src_addr + src_size <= Memory::FCRAM_PADDR + Memory::FCRAM_SIZE) {
+                    AacReplayEntry entry{};
+                    const u8* src_ptr = memory.GetFCRAMPointer(src_addr - Memory::FCRAM_PADDR);
+                    entry.src_bytes.assign(src_ptr, src_ptr + src_size);
+                    entry.response = response;
+                    const auto capture_ch = [&](u32 dst, std::vector<u8>& out) {
+                        if (dst >= Memory::FCRAM_PADDR &&
+                            dst + out_bytes <= Memory::FCRAM_PADDR + Memory::FCRAM_SIZE) {
+                            const u8* p = memory.GetFCRAMPointer(dst - Memory::FCRAM_PADDR);
+                            out.assign(p, p + out_bytes);
+                        }
+                    };
+                    if (num_ch >= 1) {
+                        capture_ch(request.decode_aac_request.dst_addr_ch0, entry.ch0_bytes);
+                    }
+                    if (num_ch >= 2) {
+                        capture_ch(request.decode_aac_request.dst_addr_ch1, entry.ch1_bytes);
+                    }
+                    if (aac_replay_cache.size() >= MAX_AAC_REPLAY_ENTRIES) {
+                        aac_replay_cache.pop_front();
+                    }
+                    aac_replay_cache.push_back(std::move(entry));
+                }
+            }
+        }
         pipe_data[static_cast<u32>(pipe_number)].resize(sizeof(response));
         std::memcpy(pipe_data[static_cast<u32>(pipe_number)].data(), &response, sizeof(response));
 
@@ -377,6 +497,7 @@ void DspHle::Impl::Initialize() {
         }
     }
     aac_decoder->Reset();
+    aac_replay_cache.clear();
     ResetPipes();
 }
 
@@ -418,6 +539,7 @@ void DspHle::Impl::Wakeup() {
         }
     }
     aac_decoder->Reset();
+    aac_replay_cache.clear();
     ResetPipes();
 }
 
@@ -696,7 +818,7 @@ DspHle::~DspHle() {
     impl.reset();
 }
 
-void DspHle::Impl::PrepareForStateLoad() {
+void DspHle::Impl::PrepareForStateLoad(bool reset_aac) {
     core_timing.UnscheduleEvent(tick_event, 0);
     tick_event = nullptr;
     {
@@ -709,7 +831,10 @@ void DspHle::Impl::PrepareForStateLoad() {
         sleep_reply_frames = 0;
         interrupt_handler = nullptr;
     }
-    aac_decoder->Reset();
+    if (reset_aac) {
+        aac_decoder->Reset();
+        aac_replay_cache.clear();
+    }
     ResetPipes();
 }
 
@@ -732,9 +857,9 @@ bool DspHle::ProduceFrameAhead() {
     return impl && impl->MixFrameAhead();
 }
 
-void DspHle::PrepareForStateLoad() {
+void DspHle::PrepareForStateLoad(bool reset_aac) {
     if (impl) {
-        impl->PrepareForStateLoad();
+        impl->PrepareForStateLoad(reset_aac);
     }
 }
 
@@ -794,6 +919,16 @@ void DspHle::LoadComponent(std::span<const u8> component_data) {
 
 void DspHle::UnloadComponent() {
     // Do nothing
+}
+
+void DspHle::SaveRunAheadState(Core::RunAheadWriter& w) {
+    std::scoped_lock lock{production_mutex};
+    impl->SaveRunAheadState(w);
+}
+
+bool DspHle::LoadRunAheadState(Core::RunAheadReader& r) {
+    std::scoped_lock lock{production_mutex};
+    return impl->LoadRunAheadState(r);
 }
 
 } // namespace AudioCore

@@ -125,7 +125,7 @@ struct AutoDbgDat {
 static_assert(sizeof(AutoDbgDat) == 0x108, "AutoDbgDat structure size is wrong");
 
 NIM_U::NIM_U(Core::System& system) : ServiceFramework("nim:u", 2) {
-    const FunctionInfo functions[] = {
+    static constexpr FunctionInfo functions[] = {
         // clang-format off
         {0x0001, &NIM_U::StartNetworkUpdate, "StartNetworkUpdate"},
         {0x0002, &NIM_U::GetProgress, "GetProgress"},

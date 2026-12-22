@@ -13,6 +13,10 @@ public:
     GSP_LCD();
     ~GSP_LCD() = default;
 
+    std::string_view GetRunAheadFamily(std::string_view) const override {
+        return "gsp::Lcd";
+    }
+
 private:
     SERVICE_SERIALIZATION_SIMPLE
 };

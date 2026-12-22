@@ -1999,6 +1999,7 @@ void RendererVulkan::Compose() {
     // Where the window can tell when images reach the display, it keeps VBlanks in step with
     // the refreshes of that display
     system.frame_limiter.SetPacingScale(main_present_window.SpeedScale());
+    system.frame_limiter.SetPacingActive(main_present_window.IsPacingActive());
 
     system.perf_stats->EndSwap();
     rasterizer.TickFrame();

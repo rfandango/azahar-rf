@@ -40,7 +40,7 @@ namespace Pica::Shader::Generator::GLSL {
  * @returns String of the shader source code
  */
 std::string GenerateTrivialVertexShader(bool use_clip_planes, bool separable_shader,
-                                        bool wide = false);
+                                        bool wide = false, bool use_tangent_basis = false);
 
 /**
  * Generates the GLSL vertex shader program source code for the given VS program

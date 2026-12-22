@@ -17,8 +17,9 @@ namespace MemoryLayout {
 enum Kind : u32 {
     Bytes = 0,   ///< Copies, fills and reads by the game
     Colour = 1,  ///< The colour buffer of a draw, or the source of a display transfer
-    Depth = 2,   ///< The depth buffer of a draw
+    Depth = 2,   ///< The depth values of a draw's depth/stencil buffer
     Texture = 3, ///< What a draw samples
+    Stencil = 4, ///< The stencil values of a draw's depth/stencil buffer
 };
 constexpr u32 Make(Kind kind, u32 width, u32 bits_per_pixel) {
     return (kind << 28) | (bits_per_pixel << 16) | width;
@@ -55,9 +56,10 @@ struct MemoryRange {
         const Kind other_kind = KindOf(other.layout);
         if (kind == Texture || other_kind == Texture) {
             // A texture may be laid over colours with rows of another length and still be
-            // of use, to average them for one. Over depth only where the rows line up.
+            // of use, to average them for one. Over depth or stencil only where the rows line up.
             const Kind drawn_as = kind == Texture ? other_kind : kind;
-            return drawn_as != Depth || PixelsOf(layout) == PixelsOf(other.layout);
+            return (drawn_as != Depth && drawn_as != Stencil) ||
+                   PixelsOf(layout) == PixelsOf(other.layout);
         }
         return layout == other.layout;
     }
@@ -84,10 +86,13 @@ struct LinePattern {
 };
 
 /// Takes the memory of `range` out of `pieces`, each of which has its range where `range_of` says.
+/// When `same_layout_only` is true, only pieces with the exact same `layout` as `range` are cut.
 template <typename Pieces, typename Projection>
-void CutOutRange(Pieces& pieces, const MemoryRange& range, Projection range_of) {
+void CutOutRange(Pieces& pieces, const MemoryRange& range, Projection range_of,
+                 bool same_layout_only = false) {
     for (auto it = pieces.begin(); it != pieces.end();) {
-        if (!std::invoke(range_of, *it).Overlaps(range)) {
+        const MemoryRange& cur = std::invoke(range_of, *it);
+        if (!cur.Overlaps(range) || (same_layout_only && cur.layout != range.layout)) {
             ++it;
             continue;
         }
@@ -133,6 +138,9 @@ public:
     void Add(MemoryRange range);
     /// Takes the memory of the range out, whatever it is laid out as
     void Remove(const MemoryRange& range);
+    /// Takes the memory of the range out for pieces with the exact same layout only (e.g.
+    /// overwriting depth values without touching stencil, raw bytes, or texture reads)
+    void RemoveLayout(const MemoryRange& range);
     /// Takes the lines out of the memory of the range, which is what a copy with gaps
     /// replaces: what the pieces hold of the range is left for the gaps alone.
     void RemoveLines(const MemoryRange& range, const LinePattern& lines);

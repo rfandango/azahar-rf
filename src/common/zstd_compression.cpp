@@ -246,6 +246,162 @@ std::streamsize ZstdIStreamBuf::xsgetn(char* dst, std::streamsize count) {
     return total;
 }
 
+struct ZstdOStreamBuf::Impl {
+    static constexpr std::size_t IN_BUF_SIZE = 128 * 1024;
+    static constexpr std::size_t OUT_BUF_SIZE = 128 * 1024;
+
+    ZSTD_CStream* cstream{};
+    std::function<std::size_t(const u8*, std::size_t)> writer;
+    std::vector<char> in_buf;
+    std::vector<u8> out_buf;
+    bool frame_ended{false};
+    bool failed{false};
+
+    explicit Impl(std::function<std::size_t(const u8*, std::size_t)> writer_)
+        : cstream{ZSTD_createCStream()}, writer{std::move(writer_)}, in_buf(IN_BUF_SIZE),
+          out_buf(OUT_BUF_SIZE) {
+        if (!cstream) {
+            throw std::runtime_error("Failed to create ZSTD_CStream");
+        }
+        // Same frame parameters as CompressDataZSTDDefault: default level, content checksum.
+        if (ZSTD_isError(
+                ZSTD_CCtx_setParameter(cstream, ZSTD_c_compressionLevel, ZSTD_CLEVEL_DEFAULT)) ||
+            ZSTD_isError(ZSTD_CCtx_setParameter(cstream, ZSTD_c_checksumFlag, 1))) {
+            ZSTD_freeCStream(cstream);
+            cstream = nullptr;
+            throw std::runtime_error("Failed to configure ZSTD_CStream parameters");
+        }
+        // No explicit init: the first ZSTD_compressStream2 call begins the frame, so parameters
+        // set above are honored (ZSTD_initCStream would reset them).
+    }
+
+    ~Impl() {
+        if (cstream) {
+            ZSTD_freeCStream(cstream);
+        }
+    }
+
+    void CompressInto(const void* src, std::size_t len, ZSTD_EndDirective end) {
+        if (failed) {
+            throw std::runtime_error("ZSTD stream already failed");
+        }
+        ZSTD_inBuffer in{src, len, 0};
+        bool frame_done = false;
+        do {
+            ZSTD_outBuffer out{out_buf.data(), out_buf.size(), 0};
+            const std::size_t ret = ZSTD_compressStream2(cstream, &out, &in, end);
+            if (ZSTD_isError(ret)) {
+                failed = true;
+                throw std::runtime_error(std::string("ZSTD_compressStream2 failed: ") +
+                                         ZSTD_getErrorName(ret));
+            }
+            if (out.pos > 0) {
+                const std::size_t written = writer(out_buf.data(), out.pos);
+                if (written == std::numeric_limits<std::size_t>::max() || written != out.pos) {
+                    failed = true;
+                    throw std::runtime_error("I/O error writing ZSTD stream");
+                }
+            }
+            if (end == ZSTD_e_end && ret == 0) {
+                frame_done = true;
+            }
+        } while (in.pos < in.size || (end == ZSTD_e_end && !frame_done));
+        if (end == ZSTD_e_end) {
+            frame_ended = true;
+        }
+    }
+};
+
+ZstdOStreamBuf::ZstdOStreamBuf(std::function<std::size_t(const u8*, std::size_t)> writer)
+    : impl{std::make_unique<Impl>(std::move(writer))} {
+    setp(impl->in_buf.data(), impl->in_buf.data() + impl->in_buf.size());
+}
+
+ZstdOStreamBuf::~ZstdOStreamBuf() = default;
+
+ZstdOStreamBuf::int_type ZstdOStreamBuf::overflow(int_type ch) {
+    if (impl->failed || impl->frame_ended) {
+        return traits_type::eof();
+    }
+    if (ch != traits_type::eof()) {
+        if (pptr() == epptr()) {
+            // Put area full: drain it to make room for the incoming byte.
+            try {
+                impl->CompressInto(impl->in_buf.data(), impl->in_buf.size(), ZSTD_e_continue);
+            } catch (const std::exception&) {
+                return traits_type::eof();
+            }
+            pbump(-static_cast<int>(impl->in_buf.size()));
+        }
+        *pptr() = static_cast<char>(ch);
+        pbump(1);
+    }
+    return traits_type::not_eof(ch);
+}
+
+std::streamsize ZstdOStreamBuf::xsputn(const char* src, std::streamsize count) {
+    if (impl->failed || impl->frame_ended) {
+        return 0;
+    }
+    std::streamsize total = 0;
+    while (total < count) {
+        const std::size_t avail = static_cast<std::size_t>(epptr() - pptr());
+        const std::size_t take =
+            std::min<std::size_t>(avail, static_cast<std::size_t>(count - total));
+        std::memcpy(pptr(), src + total, take);
+        pbump(static_cast<int>(take));
+        total += static_cast<std::streamsize>(take);
+        if (pptr() == epptr()) {
+            try {
+                impl->CompressInto(impl->in_buf.data(), impl->in_buf.size(), ZSTD_e_continue);
+            } catch (const std::exception&) {
+                // Report a short write (< count) even when this chunk filled the put area on the
+                // exact final byte so std::ostream sets badbit immediately.
+                return total - static_cast<std::streamsize>(take);
+            }
+            pbump(-static_cast<int>(impl->in_buf.size()));
+        }
+    }
+    return total;
+}
+
+int ZstdOStreamBuf::sync() {
+    if (impl->failed || impl->frame_ended) {
+        return -1;
+    }
+    try {
+        const std::size_t buffered = static_cast<std::size_t>(pptr() - pbase());
+        if (buffered > 0) {
+            impl->CompressInto(impl->in_buf.data(), buffered, ZSTD_e_continue);
+            pbump(-static_cast<int>(buffered));
+        }
+    } catch (const std::exception&) {
+        return -1;
+    }
+    return 0;
+}
+
+bool ZstdOStreamBuf::Complete() {
+    if (impl->failed) {
+        return false;
+    }
+    if (impl->frame_ended) {
+        return true;
+    }
+    try {
+        const std::size_t buffered = static_cast<std::size_t>(pptr() - pbase());
+        if (buffered > 0) {
+            impl->CompressInto(impl->in_buf.data(), buffered, ZSTD_e_continue);
+            pbump(-static_cast<int>(buffered));
+        }
+        impl->CompressInto(nullptr, 0, ZSTD_e_end);
+        setp(impl->in_buf.data(), impl->in_buf.data() + impl->in_buf.size());
+    } catch (const std::exception&) {
+        return false;
+    }
+    return true;
+}
+
 } // namespace Common::Compression
 
 namespace FileUtil {

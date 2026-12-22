@@ -89,6 +89,17 @@ void MemoryRanges::Remove(const MemoryRange& range) {
     }
 }
 
+void MemoryRanges::RemoveLayout(const MemoryRange& range) {
+    if (range.Empty()) {
+        return;
+    }
+    CutOutRange(ranges, range, std::identity{}, true);
+    if (!gaps.empty()) {
+        CutOutRange(gaps, range, &Gaps::range, true);
+        SortGaps();
+    }
+}
+
 void MemoryRanges::SortGaps() {
     std::ranges::sort(gaps, [](const Gaps& a, const Gaps& b) {
         return std::tie(a.range.start, a.range.end, a.range.layout, a.lines.origin, a.lines.line,

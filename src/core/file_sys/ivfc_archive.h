@@ -6,10 +6,12 @@
 
 #include <cstddef>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 #include <boost/serialization/export.hpp>
 #include <boost/serialization/shared_ptr.hpp>
+#include <boost/serialization/version.hpp>
 #include "common/common_types.h"
 #include "common/file_util.h"
 #include "core/file_sys/archive_backend.h"
@@ -17,6 +19,7 @@
 #include "core/file_sys/file_backend.h"
 #include "core/file_sys/romfs_reader.h"
 #include "core/hle/result.h"
+#include "core/run_ahead_checkpoint_context.h"
 
 namespace FileSys {
 
@@ -138,6 +141,17 @@ private:
     template <class Archive>
     void serialize(Archive& ar, const unsigned int) {
         ar& boost::serialization::base_object<FileBackend>(*this);
+        if (auto* ra_ctx = Core::RunAheadCheckpointContext::Current()) {
+            if constexpr (Archive::is_saving::value) {
+                const u32 id = ra_ctx->PreserveRomFSReader(romfs_file);
+                ar << id;
+            } else {
+                u32 id = 0;
+                ar >> id;
+                romfs_file = ra_ctx->LookupRomFSReader(id);
+            }
+            return;
+        }
         ar & romfs_file;
     }
     friend class boost::serialization::access;
@@ -153,9 +167,22 @@ public:
     }
 };
 
+enum class BuiltInRomFS : u8 {
+    None = 0,
+    MiiData = 1,
+    CountryList = 2,
+    SharedFont = 3,
+    BadWordList = 4,
+};
+
+std::span<const u8> GetBuiltInRomFSSpan(BuiltInRomFS asset);
+BuiltInRomFS DetectBuiltInRomFS(std::span<const u8> bytes);
+
 class IVFCFileInMemory : public FileBackend {
 public:
     IVFCFileInMemory(std::vector<u8> bytes, u64 offset, u64 size,
+                     std::unique_ptr<DelayGenerator> delay_generator_);
+    IVFCFileInMemory(BuiltInRomFS asset, u64 offset, u64 size,
                      std::unique_ptr<DelayGenerator> delay_generator_);
 
     ResultVal<std::size_t> Read(u64 offset, std::size_t length, u8* buffer) const override;
@@ -169,6 +196,7 @@ public:
     void Flush() const override {}
 
 private:
+    BuiltInRomFS builtin_asset = BuiltInRomFS::None;
     std::vector<u8> romfs_file;
     u64 data_offset;
     u64 data_size;
@@ -176,9 +204,24 @@ private:
     IVFCFileInMemory() = default;
 
     template <class Archive>
-    void serialize(Archive& ar, const unsigned int) {
+    void serialize(Archive& ar, const unsigned int file_version) {
         ar& boost::serialization::base_object<FileBackend>(*this);
-        ar & romfs_file;
+        if (file_version >= 1) {
+            ar & builtin_asset;
+            if (builtin_asset == BuiltInRomFS::None) {
+                ar & romfs_file;
+            } else if constexpr (Archive::is_loading::value) {
+                romfs_file.clear();
+            }
+        } else {
+            ar & romfs_file;
+            if constexpr (Archive::is_loading::value) {
+                builtin_asset = DetectBuiltInRomFS(romfs_file);
+                if (builtin_asset != BuiltInRomFS::None) {
+                    std::vector<u8>{}.swap(romfs_file);
+                }
+            }
+        }
         ar & data_offset;
         ar & data_size;
     }
@@ -189,6 +232,7 @@ private:
 
 BOOST_CLASS_EXPORT_KEY(FileSys::IVFCFile)
 BOOST_CLASS_EXPORT_KEY(FileSys::IVFCFileInMemory)
+BOOST_CLASS_VERSION(FileSys::IVFCFileInMemory, 1)
 BOOST_CLASS_EXPORT_KEY(FileSys::IVFCDelayGenerator)
 BOOST_CLASS_EXPORT_KEY(FileSys::RomFSDelayGenerator)
 BOOST_CLASS_EXPORT_KEY(FileSys::ExeFSDelayGenerator)

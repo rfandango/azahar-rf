@@ -6,17 +6,20 @@
 #include <fstream>
 #include <catch2/catch_test_macros.hpp>
 #include <nihstro/shader_bytecode.h>
+#include "video_core/heuristics/blur_target_policy.h"
 #include "video_core/heuristics/downscaled_target_policy.h"
 #include "video_core/heuristics/late_readback_policy.h"
 #include "video_core/heuristics/pacing_policy.h"
 #include "video_core/heuristics/resolution_policy.h"
 #include "video_core/heuristics/scale_policy.h"
+#include "video_core/heuristics/subpixel_cull_policy.h"
 #include "video_core/liveness/column_use.h"
 #include "video_core/liveness/memory_ranges.h"
 #include "video_core/pica/shader_setup.h"
 #include "video_core/renderer_vulkan/vk_clear_substitution.h"
 #include "video_core/renderer_vulkan/vk_depth_first_policy.h"
 #include "video_core/renderer_vulkan/vk_in_place_policy.h"
+#include "video_core/renderer_vulkan/vk_memory_budget_policy.h"
 #include "video_core/renderer_vulkan/vk_render_pass_policy.h"
 #include "video_core/renderer_vulkan/vk_stand_in_config.h"
 #include "video_core/shader/generator/glsl_shader_gen.h"
@@ -1014,6 +1017,496 @@ TEST_CASE("SPIRV::GenerateVertexShader emits valid SPIR-V 1.3 across all PICA VS
                    GLSL::GenerateFixedGeometryShader(gs_cfg, gs_clip), ".geom");
         check_blob("gs_fixed_noclip", SPIRV::GenerateFixedGeometryShader(gs_cfg, gs_noclip),
                    GLSL::GenerateFixedGeometryShader(gs_cfg, gs_noclip), ".geom");
+    }
+}
+
+TEST_CASE("BlurTapDetector recognizes vertex- and UV-shifted multi-draw taps and enforces guards",
+          "[video_core]") {
+    using Detector = VideoCore::BlurTapDetector;
+    using TapDraw = Detector::TapDraw;
+    Detector detector;
+
+    const auto make_flipped_quad = [](f32 dx, f32 dy, PAddr src = 0x18400100,
+                                      PAddr dst = 0x18404180, u32 size = 64) {
+        const f32 s = static_cast<f32>(size);
+        return TapDraw{
+            .dst_addr = dst,
+            .dst_width = size,
+            .dst_height = size,
+            .src_addr = src,
+            .src_width = size,
+            .src_height = size,
+            .src_format = 0,
+            .vp_width = s,
+            .vp_height = s,
+            .count = 4,
+            .px = {s + dx, dx, s + dx, dx, 0.f, 0.f},
+            .py = {dy, dy, s + dy, s + dy, 0.f, 0.f},
+            .tx = {0.f, s, 0.f, s, 0.f, 0.f},
+            .ty = {s, s, 0.f, 0.f, 0.f, 0.f},
+        };
+    };
+
+    SECTION("Vertex-shifted 8-tap bloom ring (Stella Glow pattern)") {
+        const std::array<std::pair<f32, f32>, 8> offsets = {{
+            {-1.25f, -1.25f},
+            {-1.25f, +1.25f},
+            {+1.25f, +1.25f},
+            {+1.25f, -1.25f},
+            {0.f, +1.25f},
+            {0.f, -1.25f},
+            {+1.25f, 0.f},
+            {-1.25f, 0.f},
+        }};
+        REQUIRE_FALSE(detector.NoteDraw(make_flipped_quad(offsets[0].first, offsets[0].second)));
+        for (std::size_t i = 1; i < offsets.size(); ++i) {
+            CHECK(detector.NoteDraw(make_flipped_quad(offsets[i].first, offsets[i].second)));
+        }
+    }
+
+    SECTION("UV-shifted upright taps match identically") {
+        const auto make_uv_quad = [](f32 du, f32 dv) {
+            return TapDraw{
+                .dst_addr = 0x18404180,
+                .dst_width = 64,
+                .dst_height = 64,
+                .src_addr = 0x18400100,
+                .src_width = 64,
+                .src_height = 64,
+                .src_format = 0,
+                .vp_width = 64.f,
+                .vp_height = 64.f,
+                .count = 4,
+                .px = {0.f, 64.f, 0.f, 64.f, 0.f, 0.f},
+                .py = {0.f, 0.f, 64.f, 64.f, 0.f, 0.f},
+                .tx = {du, 64.f + du, du, 64.f + du, 0.f, 0.f},
+                .ty = {dv, dv, 64.f + dv, 64.f + dv, 0.f, 0.f},
+            };
+        };
+        REQUIRE_FALSE(detector.NoteDraw(make_uv_quad(0.f, 0.f)));
+        CHECK(detector.NoteDraw(make_uv_quad(1.f, 0.f)));
+        CHECK(detector.NoteDraw(make_uv_quad(2.f, 0.f)));
+    }
+
+    SECTION("Rejects screen-sized targets, tiny sprites, scaled draws, and out-of-range steps") {
+        // Screen-sized target (240x320 > MAX_BLUR_PIXELS)
+        TapDraw screen = make_flipped_quad(0.f, 0.f);
+        screen.dst_width = 240;
+        screen.dst_height = 320;
+        REQUIRE_FALSE(detector.NoteDraw(screen));
+        screen = make_flipped_quad(1.f, 0.f);
+        screen.dst_width = 240;
+        screen.dst_height = 320;
+        CHECK_FALSE(detector.NoteDraw(screen));
+
+        // Tiny 16x16 sprite inside 64x64 viewport (< 50% coverage)
+        const auto make_sprite = [](f32 dx) {
+            return TapDraw{
+                .dst_addr = 0x18404180,
+                .dst_width = 64,
+                .dst_height = 64,
+                .src_addr = 0x18400100,
+                .src_width = 64,
+                .src_height = 64,
+                .src_format = 0,
+                .vp_width = 64.f,
+                .vp_height = 64.f,
+                .count = 4,
+                .px = {dx, dx + 16.f, dx, dx + 16.f, 0.f, 0.f},
+                .py = {0.f, 0.f, 16.f, 16.f, 0.f, 0.f},
+                .tx = {0.f, 16.f, 0.f, 16.f, 0.f, 0.f},
+                .ty = {0.f, 0.f, 16.f, 16.f, 0.f, 0.f},
+            };
+        };
+        REQUIRE_FALSE(detector.NoteDraw(make_sprite(0.f)));
+        CHECK_FALSE(detector.NoteDraw(make_sprite(1.f)));
+
+        // Non-1:1 downsampling quad (2x texels per pixel)
+        TapDraw scaled = make_flipped_quad(0.f, 0.f);
+        for (f32& v : scaled.tx) {
+            v *= 2.f;
+        }
+        REQUIRE_FALSE(detector.NoteDraw(scaled));
+        TapDraw scaled2 = make_flipped_quad(1.f, 0.f);
+        for (f32& v : scaled2.tx) {
+            v *= 2.f;
+        }
+        CHECK_FALSE(detector.NoteDraw(scaled2));
+
+        // Zero shift and oversized shift (> MOST_TEXEL_STEP)
+        REQUIRE_FALSE(detector.NoteDraw(make_flipped_quad(0.f, 0.f)));
+        CHECK_FALSE(detector.NoteDraw(make_flipped_quad(0.f, 0.f)));
+        CHECK_FALSE(detector.NoteDraw(make_flipped_quad(8.f, 0.f)));
+
+        // Reset clears streak
+        REQUIRE_FALSE(detector.NoteDraw(make_flipped_quad(0.f, 0.f)));
+        detector.Reset();
+        CHECK_FALSE(detector.NoteDraw(make_flipped_quad(1.f, 0.f)));
+    }
+}
+
+TEST_CASE("BlurTargetPolicy tracks native-scale blur buffers, depth opt-out, expiry, LRU, and reset",
+          "[video_core]") {
+    using Policy = VideoCore::BlurTargetPolicy;
+    using T = Policy::Thresholds;
+    Policy policy;
+
+    const PAddr src = 0x18400100;
+    const PAddr dst = 0x18404180;
+
+    SECTION("Records pair, refreshes without re-adding, and expires after BUFFER_MEMORY_VBLANKS") {
+        const auto first = policy.NoteBlurPair(src, 64, 64, dst, 64, 64, 10);
+        CHECK(first.src_added);
+        CHECK(first.dst_added);
+        CHECK(policy.Count() == 2);
+
+        const auto again = policy.NoteBlurPair(src, 64, 64, dst, 64, 64, 11);
+        CHECK_FALSE(again.src_added);
+        CHECK_FALSE(again.dst_added);
+
+        CHECK(policy.IsNativeBlurTarget(src, 64, 64, 11));
+        CHECK(policy.IsNativeBlurTarget(dst, 64, 64, 11 + T::BUFFER_MEMORY_VBLANKS));
+        CHECK_FALSE(policy.IsNativeBlurTarget(dst, 64, 64, 11 + T::BUFFER_MEMORY_VBLANKS + 1));
+    }
+
+    SECTION("Depth use permanently opts that buffer out without affecting its partner") {
+        (void)policy.NoteBlurPair(src, 64, 64, dst, 64, 64, 20);
+        CHECK(policy.EvaluateFramebuffer(src, 64, 64, false, 20));
+        CHECK_FALSE(policy.EvaluateFramebuffer(src, 64, 64, true, 20));
+        CHECK_FALSE(policy.IsNativeBlurTarget(src, 64, 64, 20));
+        CHECK(policy.EvaluateFramebuffer(dst, 64, 64, false, 20));
+        CHECK(policy.IsNativeBlurTarget(dst, 64, 64, 20));
+    }
+
+    SECTION("Rejects oversized buffers, evicts LRU at cap, and Reset clears all state") {
+        const auto big = policy.NoteBlurPair(0x18000000, 256, 512, dst, 64, 64, 1);
+        CHECK_FALSE(big.src_added);
+        CHECK_FALSE(big.dst_added);
+        CHECK(policy.Empty());
+
+        for (u32 i = 0; i < T::MAX_NATIVE_BLUR_TARGETS; ++i) {
+            (void)policy.NoteBlurPair(0x18400000 + i * 0x1000, 64, 64,
+                                      0x18400000 + i * 0x1000, 64, 64, 100 + i);
+        }
+        CHECK(policy.Count() == T::MAX_NATIVE_BLUR_TARGETS);
+        const auto evict = policy.NoteBlurPair(0x18500000, 64, 64, 0x18500000, 64, 64, 200);
+        CHECK(evict.src_added);
+        CHECK(policy.Count() == T::MAX_NATIVE_BLUR_TARGETS);
+        CHECK_FALSE(policy.IsNativeBlurTarget(0x18400000, 64, 64, 200));
+        CHECK(policy.IsNativeBlurTarget(0x18500000, 64, 64, 200));
+
+        policy.Reset();
+        CHECK(policy.Empty());
+    }
+}
+
+TEST_CASE("SubpixelCullPolicy culls flat 2D triangles missing 1x pixel centers and guards boundaries",
+          "[video_core]") {
+    using Policy = VideoCore::SubpixelCullPolicy;
+
+    SECTION("Ridge Racer draw 130: keeps visible HUD quad and culls collapsed 0.5px banner") {
+        const std::array<f32, 12> px = {
+            47.f,   23.f,   47.f,   47.f,   23.f,   23.f,
+            130.25f, 129.75f, 130.25f, 130.25f, 129.75f, 129.75f,
+        };
+        const std::array<f32, 12> py = {
+            400.f, 400.f, 288.f, 288.f, 400.f, 288.f,
+            372.f, 372.f, 28.f,  28.f,  372.f, 28.f,
+        };
+        const std::array<f32, 12> w = {
+            1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f,
+        };
+
+        const auto d = Policy::EvaluateTriangleList(px, py, w);
+        CHECK(d.any_culled);
+        CHECK_FALSE(d.all_culled);
+        CHECK(d.culled_triangle_mask == 0b1100ULL);
+        CHECK(d.kept_vertex_count == 6);
+    }
+
+    SECTION("All-culled single quad sets all_culled on either X or Y collapse") {
+        const std::array<f32, 6> px = {130.25f, 129.75f, 130.25f, 130.25f, 129.75f, 129.75f};
+        const std::array<f32, 6> py = {372.f, 372.f, 28.f, 28.f, 372.f, 28.f};
+        const std::array<f32, 6> w = {1.f, 1.f, 1.f, 1.f, 1.f, 1.f};
+        const auto dx = Policy::EvaluateTriangleList(px, py, w);
+        CHECK(dx.any_culled);
+        CHECK(dx.all_culled);
+        CHECK(dx.kept_vertex_count == 0);
+
+        // Swap X and Y: vertical collapsed strip [199.75, 200.25]
+        const auto dy = Policy::EvaluateTriangleList(py, px, w);
+        CHECK(dy.any_culled);
+        CHECK(dy.all_culled);
+    }
+
+    SECTION("Preserves intervals touching or straddling any 1x half-integer pixel center") {
+        CHECK(Policy::AxisMissesNativePixelCenters(129.75f, 130.25f));
+        CHECK(Policy::AxisMissesNativePixelCenters(0.0f, 0.4f));
+        CHECK_FALSE(Policy::AxisMissesNativePixelCenters(129.5f, 130.0f));
+        CHECK_FALSE(Policy::AxisMissesNativePixelCenters(130.0f, 130.5f));
+        CHECK_FALSE(Policy::AxisMissesNativePixelCenters(129.0f, 130.0f));
+        CHECK_FALSE(Policy::AxisMissesNativePixelCenters(129.4f, 129.6f));
+    }
+
+    SECTION("Rejects perspective draws (varying w) and malformed inputs") {
+        const std::array<f32, 3> px = {130.25f, 129.75f, 130.25f};
+        const std::array<f32, 3> py = {372.f, 372.f, 28.f};
+        const std::array<f32, 3> varying_w = {1.f, 1.f, 2.f};
+        const auto d = Policy::EvaluateTriangleList(px, py, varying_w);
+        CHECK_FALSE(d.any_culled);
+        CHECK_FALSE(d.all_culled);
+
+        const std::array<f32, 3> bad_w = {0.f, 0.f, 0.f};
+        CHECK_FALSE(Policy::EvaluateTriangleList(px, py, bad_w).any_culled);
+    }
+}
+
+TEST_CASE("MultiUnitFilterDetector identifies blur taps and bloom pyramid combines",
+          "[video_core]") {
+    using VideoCore::MultiUnitFilterDetector;
+    auto make_quad = [](PAddr addr, u32 w, u32 h, f32 u0, f32 v0, f32 u1, f32 v1,
+                        bool linear = true) {
+        MultiUnitFilterDetector::UnitInfo u{};
+        u.enabled = true;
+        u.is_2d = true;
+        u.linear_filter = linear;
+        u.addr = addr;
+        u.width = w;
+        u.height = h;
+        u.format = 0;
+        u.tx = {u0, u1, u0, u1, u0, u1};
+        u.ty = {v0, v0, v1, v0, v1, v1};
+        return u;
+    };
+
+    SECTION("Axis-aligned and rotated/diagonal multi-tap blur draws match") {
+        MultiUnitFilterDetector::Draw axis{};
+        axis.count = 6;
+        axis.units[0] = make_quad(0x18422000, 32, 64, 0.f, 0.f, 32.f, 64.f);
+        axis.units[1] = make_quad(0x18422000, 32, 64, 1.f, 0.f, 33.f, 64.f);
+        CHECK(MultiUnitFilterDetector::DetectUnits(axis) == 0b011u);
+
+        MultiUnitFilterDetector::Draw diag1{};
+        diag1.count = 6;
+        diag1.units[0] = make_quad(0x18422000, 16, 32, 0.f, 0.f, 15.f, 25.f);
+        diag1.units[1] = make_quad(0x18422000, 16, 32, 0.5f, -1.5f, 15.5f, 23.5f);
+        diag1.units[2] = make_quad(0x18422000, 16, 32, -0.5f, 1.5f, 14.5f, 26.5f);
+        CHECK(MultiUnitFilterDetector::DetectUnits(diag1) == 0b111u);
+
+        MultiUnitFilterDetector::Draw diag2{};
+        diag2.count = 6;
+        diag2.units[0] = make_quad(0x18422000, 16, 32, 1.5f, 0.5f, 16.5f, 25.5f);
+        diag2.units[1] = make_quad(0x18422000, 16, 32, -1.5f, -0.5f, 13.5f, 24.5f);
+        CHECK(MultiUnitFilterDetector::DetectUnits(diag2) == 0b011u);
+    }
+
+    SECTION("Multi-level bloom pyramid atlas combine matches (Fire Emblem draw 156)") {
+        MultiUnitFilterDetector::Draw pyramid{};
+        pyramid.count = 6;
+        pyramid.units[0] = make_quad(0x18412000, 128, 128, 0.f, 0.f, 60.f, 100.f);
+        pyramid.units[1] = make_quad(0x18412000, 128, 128, 64.f, 0.f, 94.f, 50.f);
+        pyramid.units[2] = make_quad(0x18412000, 128, 128, 96.f, 0.f, 111.f, 25.f);
+        CHECK(MultiUnitFilterDetector::DetectUnits(pyramid) == 0b111u);
+    }
+
+    SECTION("Rejection guards exclude unrelated multi-unit draws") {
+        MultiUnitFilterDetector::Draw nearest{};
+        nearest.count = 6;
+        nearest.units[0] = make_quad(0x18412000, 128, 128, 0.f, 0.f, 60.f, 100.f, false);
+        nearest.units[1] = make_quad(0x18412000, 128, 128, 64.f, 0.f, 94.f, 50.f, false);
+        CHECK(MultiUnitFilterDetector::DetectUnits(nearest) == 0u);
+
+        MultiUnitFilterDetector::Draw far_apart{};
+        far_apart.count = 6;
+        far_apart.units[0] = make_quad(0x18412000, 128, 128, 0.f, 0.f, 32.f, 32.f);
+        far_apart.units[1] = make_quad(0x18412000, 128, 128, 32.f, 0.f, 64.f, 32.f);
+        CHECK(MultiUnitFilterDetector::DetectUnits(far_apart) == 0u);
+
+        MultiUnitFilterDetector::Draw full_scene{};
+        full_scene.count = 6;
+        full_scene.units[0] = make_quad(0x18368000, 256, 512, 0.f, 0.f, 240.f, 400.f);
+        full_scene.units[1] = make_quad(0x18368000, 256, 512, 1.f, 0.f, 241.f, 400.f);
+        CHECK(MultiUnitFilterDetector::DetectUnits(full_scene) == 0u);
+
+        MultiUnitFilterDetector::Draw diff_addr{};
+        diff_addr.count = 6;
+        diff_addr.units[0] = make_quad(0x18412000, 128, 128, 0.f, 0.f, 60.f, 100.f);
+        diff_addr.units[1] = make_quad(0x18422000, 128, 128, 64.f, 0.f, 94.f, 50.f);
+        CHECK(MultiUnitFilterDetector::CandidateUnits(diff_addr) == 0u);
+        CHECK(MultiUnitFilterDetector::DetectUnits(diff_addr) == 0u);
+
+        MultiUnitFilterDetector::Draw skewed{};
+        skewed.count = 6;
+        skewed.units[0] = make_quad(0x18412000, 128, 128, 0.f, 0.f, 60.f, 100.f);
+        skewed.units[1] = make_quad(0x18412000, 128, 128, 64.f, 0.f, 94.f, 100.f);
+        CHECK(MultiUnitFilterDetector::CandidateUnits(skewed) == 0b011u);
+        CHECK(MultiUnitFilterDetector::DetectUnits(skewed) == 0u);
+    }
+}
+
+TEST_CASE("TexelSteppedPolicy tracks small filter targets, expires, evicts LRU, and opts out on depth",
+          "[video_core]") {
+    using VideoCore::TexelSteppedPolicy;
+    TexelSteppedPolicy policy;
+
+    auto make_copy_req = [](PAddr addr, u32 w, u32 h, u64 frame) {
+        return TexelSteppedPolicy::TextureCopyRequest{
+            .dst_addr = addr,
+            .dst_width = w,
+            .dst_height = h,
+            .src_is_native = false,
+            .dst_is_tiled = true,
+            .dst_levels = 1,
+            .output_gap = 0,
+            .frame = frame,
+        };
+    };
+
+    SECTION("Positive tracking, texture copy downscale decision, and rejection guards") {
+        CHECK(policy.Empty());
+        CHECK(policy.NoteBuffer(0x18412000, 128, 128, 10));
+        // Refreshing an existing entry updates timestamp without claiming a new insertion.
+        CHECK_FALSE(policy.NoteBuffer(0x18412000, 128, 128, 12));
+        CHECK(policy.Count() == 1);
+        CHECK(policy.IsTracked(0x18412000, 128, 128, 12));
+
+        const auto valid = make_copy_req(0x18412000, 128, 128, 12);
+        CHECK(policy.ShouldDownscaleTextureCopy(valid));
+
+        auto native_src = valid;
+        native_src.src_is_native = true;
+        CHECK_FALSE(policy.ShouldDownscaleTextureCopy(native_src));
+
+        auto linear_dst = valid;
+        linear_dst.dst_is_tiled = false;
+        CHECK_FALSE(policy.ShouldDownscaleTextureCopy(linear_dst));
+
+        auto multi_level = valid;
+        multi_level.dst_levels = 2;
+        CHECK_FALSE(policy.ShouldDownscaleTextureCopy(multi_level));
+
+        auto gapped = valid;
+        gapped.output_gap = 64;
+        CHECK_FALSE(policy.ShouldDownscaleTextureCopy(gapped));
+
+        // Oversized or degenerate buffers are never accepted.
+        CHECK_FALSE(policy.NoteBuffer(0x18000000, 240, 400, 12));
+        CHECK_FALSE(policy.NoteBuffer(0x18420000, 0, 128, 12));
+        CHECK_FALSE(policy.NoteBuffer(0, 128, 128, 12));
+        CHECK(policy.Count() == 1);
+    }
+
+    SECTION("Depth opt-out disables downscaling until evicted or reset") {
+        CHECK(policy.NoteBuffer(0x18412000, 128, 128, 10));
+        CHECK(policy.ShouldDownscaleTextureCopy(make_copy_req(0x18412000, 128, 128, 10)));
+
+        policy.NoteDepthUse(0x18412000, 128, 128, 11);
+        CHECK_FALSE(policy.IsTracked(0x18412000, 128, 128, 11));
+        CHECK_FALSE(policy.ShouldDownscaleTextureCopy(make_copy_req(0x18412000, 128, 128, 11)));
+
+        // Re-observing a filter draw does not undo the depth opt-out on the same entry.
+        CHECK_FALSE(policy.NoteBuffer(0x18412000, 128, 128, 12));
+        CHECK_FALSE(policy.IsTracked(0x18412000, 128, 128, 12));
+    }
+
+    SECTION("VBlank expiry, LRU eviction at capacity, and Reset") {
+        constexpr u64 ttl = TexelSteppedPolicy::Thresholds::BUFFER_MEMORY_VBLANKS;
+        CHECK(policy.NoteBuffer(0x18412000, 128, 128, 100));
+        CHECK(policy.IsTracked(0x18412000, 128, 128, 100 + ttl));
+        CHECK_FALSE(policy.IsTracked(0x18412000, 128, 128, 100 + ttl + 1));
+
+        policy.Reset();
+        CHECK(policy.Empty());
+        CHECK_FALSE(policy.IsTracked(0x18412000, 128, 128, 100));
+
+        // Fill past MAX_TRACKED_BUFFERS and confirm oldest-seen entry is evicted.
+        constexpr std::size_t cap = TexelSteppedPolicy::Thresholds::MAX_TRACKED_BUFFERS;
+        for (std::size_t i = 0; i < cap; ++i) {
+            CHECK(policy.NoteBuffer(static_cast<PAddr>(0x18400000 + i * 0x1000), 64, 64, 10 + i));
+        }
+        CHECK(policy.Count() == cap);
+        // Refresh entry 0 so entry 1 becomes the least recently seen.
+        CHECK_FALSE(policy.NoteBuffer(0x18400000, 64, 64, 10 + cap));
+        CHECK(policy.NoteBuffer(0x18500000, 64, 64, 11 + cap));
+        CHECK(policy.Count() == cap);
+        CHECK(policy.IsTracked(0x18400000, 64, 64, 11 + cap));
+        CHECK_FALSE(policy.IsTracked(0x18401000, 64, 64, 11 + cap));
+        CHECK(policy.IsTracked(0x18500000, 64, 64, 11 + cap));
+    }
+}
+
+TEST_CASE("VulkanMemoryBudgetPolicy tiers and zero impact on >=8 GiB devices", "[video_core]") {
+    using Policy = Vulkan::VulkanMemoryBudgetPolicy;
+    using T = Policy::Thresholds;
+
+    SECTION("Unknown RAM and 8+ GiB devices stay on Standard tier unchanged") {
+        for (const u64 ram : {
+                 u64{0},
+                 T::MID_RAM_MAX_BYTES + 1,
+                 u64{7300} << 20,  // Typical Android 8 GB phone usable RAM (~7.1 GiB)
+                 u64{8192} << 20,  // 8 GiB
+                 u64{12288} << 20, // 12 GiB
+                 u64{32768} << 20, // 32 GiB desktop
+             }) {
+            const auto d = Policy::Evaluate({.total_physical_memory_bytes = ram});
+            CHECK(d.tier == Policy::Tier::Standard);
+            CHECK(d.upload_buffer_bytes == T::STANDARD_UPLOAD_BUFFER_BYTES);
+            CHECK(d.download_buffer_bytes == T::STANDARD_DOWNLOAD_BUFFER_BYTES);
+            CHECK(d.stream_buffer_bytes == T::STANDARD_STREAM_BUFFER_BYTES);
+            CHECK(d.uniform_buffer_bytes == T::STANDARD_UNIFORM_BUFFER_BYTES);
+            CHECK(d.image_memory_block_bytes == T::STANDARD_IMAGE_MEMORY_BLOCK_BYTES);
+            CHECK(d.vma_preferred_large_heap_block_bytes == T::STANDARD_VMA_BLOCK_BYTES);
+        }
+    }
+
+    SECTION("6 GB devices use Mid tier") {
+        for (const u64 ram : {
+                 T::LOW_RAM_MAX_BYTES + 1,
+                 u64{5600} << 20, // Typical Android 6 GB phone usable RAM (~5.5 GiB)
+                 T::MID_RAM_MAX_BYTES,
+             }) {
+            const auto d = Policy::Evaluate({.total_physical_memory_bytes = ram});
+            CHECK(d.tier == Policy::Tier::Mid);
+            CHECK(d.upload_buffer_bytes == T::MID_UPLOAD_BUFFER_BYTES);
+            CHECK(d.download_buffer_bytes == T::STANDARD_DOWNLOAD_BUFFER_BYTES);
+            CHECK(d.stream_buffer_bytes == T::MID_STREAM_BUFFER_BYTES);
+            CHECK(d.uniform_buffer_bytes == T::STANDARD_UNIFORM_BUFFER_BYTES);
+            CHECK(d.image_memory_block_bytes == T::MID_IMAGE_MEMORY_BLOCK_BYTES);
+            CHECK(d.vma_preferred_large_heap_block_bytes == T::MID_VMA_BLOCK_BYTES);
+        }
+    }
+
+    SECTION("3-4 GB devices use Low tier with >=512 MiB upfront savings") {
+        for (const u64 ram : {
+                 u64{2800} << 20, // 3 GB Android phone usable RAM
+                 u64{3700} << 20, // 4 GB Redmi Note 8 usable RAM (Issue #10)
+                 u64{4096} << 20, // 4 GiB exact
+                 T::LOW_RAM_MAX_BYTES,
+             }) {
+            const auto d = Policy::Evaluate({.total_physical_memory_bytes = ram});
+            CHECK(d.tier == Policy::Tier::Low);
+            CHECK(d.upload_buffer_bytes == T::LOW_UPLOAD_BUFFER_BYTES);
+            CHECK(d.download_buffer_bytes == T::LOW_DOWNLOAD_BUFFER_BYTES);
+            CHECK(d.stream_buffer_bytes == T::LOW_STREAM_BUFFER_BYTES);
+            CHECK(d.uniform_buffer_bytes == T::LOW_UNIFORM_BUFFER_BYTES);
+            CHECK(d.image_memory_block_bytes == T::LOW_IMAGE_MEMORY_BLOCK_BYTES);
+            CHECK(d.vma_preferred_large_heap_block_bytes == T::LOW_VMA_BLOCK_BYTES);
+            // Low-tier upload buffer must still fit a full 4096x4096 RGBA8 texture (64 MiB).
+            CHECK(d.upload_buffer_bytes >= (64ull << 20));
+            // Upfront Vulkan pools + stream buffers must stay well under 160 MiB on 4 GB devices.
+            const u64 upfront = d.upload_buffer_bytes + d.download_buffer_bytes +
+                                d.stream_buffer_bytes + d.uniform_buffer_bytes +
+                                d.image_memory_block_bytes + d.vma_preferred_large_heap_block_bytes;
+            CHECK(upfront <= (160ull << 20));
+        }
+    }
+
+    SECTION("TierName and Reset") {
+        Policy policy;
+        policy.Reset();
+        CHECK(std::string_view{Policy::TierName(Policy::Tier::Low)} == "low");
+        CHECK(std::string_view{Policy::TierName(Policy::Tier::Mid)} == "mid");
+        CHECK(std::string_view{Policy::TierName(Policy::Tier::Standard)} == "standard");
     }
 }
 

@@ -7,6 +7,7 @@ package org.citra.citra_emu.utils
 import android.content.Context
 import android.net.Uri
 import androidx.documentfile.provider.DocumentFile
+import java.io.File
 import java.security.MessageDigest
 import org.citra.citra_emu.CitraApplication
 import org.citra.citra_emu.R
@@ -68,6 +69,7 @@ object ExternalMods {
     )
 
     private fun userRoot(context: Context): DocumentFile? {
+        DirectoryInitialization.userRootRawDir()?.let { return DocumentFile.fromFile(it) }
         val userPath = DirectoryInitialization.userPath ?: return null
         if (userPath.isEmpty()) return null
         return DocumentFile.fromTreeUri(context, Uri.parse(userPath))
@@ -285,6 +287,17 @@ object ExternalMods {
     }
 
     private fun createExactFile(parent: DocumentFile, name: String): DocumentFile? {
+        if (parent.uri.scheme == "file") {
+            val dirPath = parent.uri.path ?: return null
+            val file = File(dirPath, name)
+            return try {
+                if (file.exists()) file.delete()
+                file.createNewFile()
+                DocumentFile.fromFile(file)
+            } catch (_: Exception) {
+                null
+            }
+        }
         parent.findFile(name)?.delete()
         val mime = if (name.endsWith(".txt", ignoreCase = true)) {
             "text/plain"

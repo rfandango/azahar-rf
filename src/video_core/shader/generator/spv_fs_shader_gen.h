@@ -332,6 +332,7 @@ private:
     const Profile& profile;
 
     bool use_fragment_shader_barycentric{};
+    bool use_tangent_basis{};
     /// Whether the combiners work in half precision, and whether that is what is being written
     bool half_combiners{};
     bool relaxed{};
@@ -360,6 +361,7 @@ private:
     Id texcoord_id[NUM_NON_PROC_TEX_UNITS]{};
     Id texcoord0_w_id{};
     Id normquat_id{};
+    Id tangent_id{};
     Id view_id{};
     Id color_id{};
 

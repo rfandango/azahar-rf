@@ -91,6 +91,7 @@ u32 GSP_GPU::GetUnusedThreadId() const {
 
 CommandBuffer* GSP_GPU::GetCommandBuffer(u32 thread_id) {
     auto* ptr = shared_memory->GetPointer(0x800 + (thread_id * sizeof(CommandBuffer)));
+    system.Memory().RecordRunAheadWritePtr(ptr, sizeof(CommandBuffer));
     return reinterpret_cast<CommandBuffer*>(ptr);
 }
 
@@ -122,11 +123,14 @@ std::pair<bool, FrameBufferInfo*> GSP_GPU::GetFrameBufferInfo(u32 thread_id, u32
 
 FrameBufferUpdate* GSP_GPU::GetFrameBufferUpdate(u32 thread_id, u32 screen_index) {
     const u32 offset = 0x200 + (2 * thread_id + screen_index) * sizeof(FrameBufferUpdate);
-    return reinterpret_cast<FrameBufferUpdate*>(shared_memory->GetPointer(offset));
+    auto* ptr = shared_memory->GetPointer(offset);
+    system.Memory().RecordRunAheadWritePtr(ptr, sizeof(FrameBufferUpdate));
+    return reinterpret_cast<FrameBufferUpdate*>(ptr);
 }
 
 InterruptRelayQueue* GSP_GPU::GetInterruptRelayQueue(u32 thread_id) {
     u8* ptr = shared_memory->GetPointer(sizeof(InterruptRelayQueue) * thread_id);
+    system.Memory().RecordRunAheadWritePtr(ptr, sizeof(InterruptRelayQueue));
     return reinterpret_cast<InterruptRelayQueue*>(ptr);
 }
 
@@ -135,6 +139,10 @@ bool GSP_GPU::HasGpuRight(Kernel::HLERequestContext& ctx) {
 }
 
 void GSP_GPU::ClientDisconnected(std::shared_ptr<Kernel::ServerSession> server_session) {
+    if (system.Memory().IsRunAheadCheckpointMode()) {
+        SessionRequestHandler::ClientDisconnected(server_session);
+        return;
+    }
     SessionData* session_data = GetSessionData(server_session);
     session_data->interrupt_event = nullptr;
     session_data->registered = false;
@@ -1398,7 +1406,7 @@ SessionData* GSP_GPU::FindRegisteredThreadData(u32 thread_id) {
 }
 
 template <class Archive>
-void GSP_GPU::serialize(Archive& ar, const unsigned int) {
+void GSP_GPU::serialize(Archive& ar, const unsigned int file_version) {
     DEBUG_SERIALIZATION_POINT;
     ar& boost::serialization::base_object<Kernel::SessionRequestHandler>(*this);
     ar & shared_memory;
@@ -1407,7 +1415,11 @@ void GSP_GPU::serialize(Archive& ar, const unsigned int) {
     ar & first_initialization;
     ar & used_thread_ids;
     ar & delay_texture_copy_completion;
-    ar & pending_interrupts;
+    if (file_version >= 1) {
+        pending_interrupts.SerializeSparse(ar);
+    } else {
+        ar & pending_interrupts;
+    }
     ar & perf_recorder;
     ar & cached_framebuffer_infos;
     ar & force_buffer_swap;
@@ -1540,6 +1552,13 @@ void VramBackupHandler::RestoreVRAMWithState(State state) {
 
 void VramBackupHandler::SaveVRAMBank(size_t bank_id) {
     ASSERT(bank_id < BANK_COUNT);
+    if (system.IsRunAheadSpeculating()) {
+        system.NoteRunAheadSpeculationAbort();
+        return;
+    }
+    if (vram_backup[bank_id].size() != VRAM_BACKUP_BANK_SIZE) {
+        vram_backup[bank_id].resize(VRAM_BACKUP_BANK_SIZE);
+    }
 
     VAddr bank_vaddr = Memory::VRAM_VADDR + bank_id * VRAM_BACKUP_BANK_SIZE;
 
@@ -1552,6 +1571,13 @@ void VramBackupHandler::SaveVRAMBank(size_t bank_id) {
 
 void VramBackupHandler::RestoreVRAMBank(size_t bank_id) {
     ASSERT(bank_id < BANK_COUNT);
+    if (system.IsRunAheadSpeculating()) {
+        system.NoteRunAheadSpeculationAbort();
+        return;
+    }
+    if (vram_backup[bank_id].size() != VRAM_BACKUP_BANK_SIZE) {
+        vram_backup[bank_id].resize(VRAM_BACKUP_BANK_SIZE);
+    }
 
     VAddr bank_vaddr = Memory::VRAM_VADDR + bank_id * VRAM_BACKUP_BANK_SIZE;
     Memory::GuestWrite write{system.Memory(), bank_vaddr, VRAM_BACKUP_BANK_SIZE};

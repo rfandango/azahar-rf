@@ -17,6 +17,8 @@
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/shared_memory.h"
 #include "core/hle/service/mic/mic_u.h"
+#include "core/memory.h"
+#include "core/run_ahead_ram.h"
 
 SERVICE_CONSTRUCT_IMPL(Service::MIC::MIC_U)
 SERIALIZE_EXPORT_IMPL(Service::MIC::MIC_U)
@@ -82,6 +84,10 @@ struct State {
     SampleRate sample_rate = SampleRate::Rate16360;
 
     void WriteSamples(std::span<const u8> samples) {
+        if (auto* const ra = Core::RunAheadRamDelta::ActiveFaultInstance();
+            ra != nullptr && ra->IsTracking() && sharedmem_buffer != nullptr) [[unlikely]] {
+            ra->RecordWritePtr(sharedmem_buffer, sharedmem_size);
+        }
         u32 bytes_total_written = 0;
         auto sample_buffer = sharedmem_buffer + initial_offset;
         // Do not let sampling buffer overrun shared memory space.
@@ -397,6 +403,7 @@ struct MIC_U::Impl {
     Core::Timing& timing;
     State state{};
     Encoding encoding{};
+    bool run_ahead_desired_sampling = false;
 
 private:
     template <class Archive>
@@ -414,13 +421,11 @@ private:
         ar & encoding;
         bool is_sampling = mic && mic->IsSampling();
         ar & is_sampling;
-        if (Archive::is_loading::value) {
-            if (is_sampling) {
-                CreateMic();
-                StartSampling();
-            } else if (mic) {
-                mic->StopSampling();
-            }
+        if constexpr (Archive::is_loading::value) {
+            // Defer OS microphone stream open/start/stop until either
+            // `ReconcileHostResourcesAfterStateLoad()` (full `.cst` load) or `MoveMicFrom()`
+            // (in-place Run-Ahead rollback reusing the open OS microphone stream).
+            run_ahead_desired_sampling = is_sampling;
         }
     }
     friend class boost::serialization::access;
@@ -525,6 +530,43 @@ MIC_U::~MIC_U() {
 
 void MIC_U::ReloadMic() {
     impl->change_mic_impl_requested.store(true);
+}
+
+void MIC_U::MoveMicFrom(MIC_U& other) {
+    impl->mic = std::move(other.impl->mic);
+    const bool was_sampling = impl->mic && impl->mic->IsSampling();
+    if (impl->run_ahead_desired_sampling) {
+        if (!impl->mic) {
+            impl->CreateMic();
+        }
+        if (!was_sampling) {
+            impl->StartSampling();
+        } else {
+            const bool params_changed =
+                other.impl->encoding != impl->encoding ||
+                other.impl->state.sample_size != impl->state.sample_size ||
+                other.impl->state.looped_buffer != impl->state.looped_buffer ||
+                other.impl->state.initial_offset != impl->state.initial_offset ||
+                other.impl->state.size != impl->state.size;
+            if (params_changed) {
+                impl->mic->StopSampling();
+                impl->StartSampling();
+            } else if (other.impl->state.sample_rate != impl->state.sample_rate) {
+                impl->mic->AdjustSampleRate(GetSampleRateInHz(impl->state.sample_rate));
+            }
+        }
+    } else if (was_sampling) {
+        impl->mic->StopSampling();
+    }
+}
+
+void MIC_U::ReconcileHostResourcesAfterStateLoad() {
+    if (impl->run_ahead_desired_sampling) {
+        impl->CreateMic();
+        impl->StartSampling();
+    } else if (impl->mic) {
+        impl->mic->StopSampling();
+    }
 }
 
 void ReloadMic(Core::System& system) {

@@ -390,7 +390,8 @@ void PicaCore::ProcessCmdList(PAddr list, u32 size, bool ignore_list) [[hot]] {
     // A list sent again unchanged need not be drawn again: see ListRepeat
     ListRepeat& repeat = *list_repeat;
     repeat.record = nullptr;
-    const bool followed = head != nullptr && !debug_context && rasterizer->KeepsListResults()
+    const bool followed = head != nullptr && !debug_context && !run_ahead_suppressed &&
+                          rasterizer->KeepsListResults()
 #ifdef CITRA_ENABLE_TRACE_MARKERS
                           && !VideoCore::FrameStateDump::IsActive()
 #endif
@@ -1685,7 +1686,23 @@ void PicaCore::DrawArrays(bool is_indexed) {
 
     VideoCore::DrawTexelBounds texel_bounds;
     if (accelerate_draw) {
+        if (rasterizer->IsUpscaled()) {
+            const auto cull = SubpixelCullFlatDraw(is_indexed);
+            if (cull.any_culled) {
+                hints.subpixel_all_culled = cull.all_culled;
+                hints.subpixel_cull_mask = cull.culled_triangle_mask;
+            }
+        }
         hints.texel_step_units = TexelStepUnitsOfDraw(is_indexed);
+        if (hints.texel_step_units == 0) {
+            const u32 multi_units = MultiDrawTexelStepUnits(is_indexed);
+            if (multi_units != 0) {
+                hints.texel_step_units = multi_units;
+                hints.native_blur_target = true;
+            }
+        } else {
+            blur_tap_detector.Reset();
+        }
         if (TexelBoundsOfDraw(is_indexed, texel_bounds)) {
             hints.texel_bounds = &texel_bounds;
         }
@@ -1957,6 +1974,15 @@ PicaCore::RenderPropertiesGuess PicaCore::GuessCmdRenderProperties(PAddr list, u
     }
 
     return find_info;
+}
+
+bool PicaCore::CommandList::LoadRunAhead(Core::RunAheadReader& r, Memory::MemorySystem& mem) {
+    if (!r.ReadPod(addr) || !r.ReadPod(length) || !r.ReadPod(current_index)) {
+        return false;
+    }
+    const u8* ptr = mem.GetPhysicalPointer(addr);
+    head = reinterpret_cast<const u32*>(ptr);
+    return true;
 }
 
 template <class Archive>

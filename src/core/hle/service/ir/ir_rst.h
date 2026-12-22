@@ -50,6 +50,32 @@ public:
         artic_controller = ac;
     }
 
+    void SampleLiveExtraInput(u32& out_buttons, s16& out_c_stick_x, s16& out_c_stick_y);
+    void SetRunAheadFrozenExtraInput(u32 buttons, s16 c_stick_x, s16 c_stick_y);
+    void ClearRunAheadFrozenExtraInput();
+
+    /// Transfers host ZL/ZR/C-Stick devices across an in-place Run-Ahead rollback.
+    void MoveInputDevicesFrom(IR_RST& other) {
+        zl_button = std::move(other.zl_button);
+        zr_button = std::move(other.zr_button);
+        c_stick = std::move(other.c_stick);
+        is_device_reload_pending.store(other.is_device_reload_pending.load(),
+                                       std::memory_order_relaxed);
+    }
+
+    std::string_view GetRunAheadFamily(std::string_view) const override {
+        return "ir:rst";
+    }
+    bool IsAlwaysActiveForRunAhead() const override {
+        return true;
+    }
+    bool NeedsRunAheadHostTransfer() const override {
+        return true;
+    }
+    void TransferHostStateFrom(Kernel::SessionRequestHandler& prev) override {
+        MoveInputDevicesFrom(static_cast<IR_RST&>(prev));
+    }
+
 private:
     /**
      * GetHandles service function
@@ -92,11 +118,15 @@ private:
     std::unique_ptr<Input::ButtonDevice> zl_button;
     std::unique_ptr<Input::ButtonDevice> zr_button;
     std::unique_ptr<Input::AnalogDevice> c_stick;
-    std::atomic<bool> is_device_reload_pending{false};
+    std::atomic<bool> is_device_reload_pending{true};
     bool raw_c_stick{false};
     int update_period{0};
 
     std::shared_ptr<Service::HID::ArticBaseController> artic_controller = nullptr;
+    bool run_ahead_frozen_active{false};
+    u32 run_ahead_frozen_buttons{0};
+    s16 run_ahead_frozen_c_stick_x{0};
+    s16 run_ahead_frozen_c_stick_y{0};
 
     template <class Archive>
     void serialize(Archive& ar, const unsigned int);

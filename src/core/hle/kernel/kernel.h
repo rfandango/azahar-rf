@@ -421,6 +421,10 @@ public:
 
     void UpdateCore1AppCpuLimit();
 
+    /// Resets per-session kernel objects in place for Run-Ahead rollback while keeping
+    /// KernelSystem, ThreadManagers, TimerManager, and ResourceLimitList addresses stable.
+    void PrepareForRunAheadRestore();
+
 private:
     void MemoryInit(MemoryMode memory_mode, u64 override_init_time);
 

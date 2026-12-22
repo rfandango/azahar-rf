@@ -25,6 +25,7 @@ Available per game from the **Mods** screen (long-press a game in the library).
 | The Legend of Zelda: A Link Between Worlds | 120 FPS | EUR, USA |
 | The Legend of Zelda: Majora's Mask 3D | 60 FPS, 120 FPS | EUR, USA, KOR |
 | The Legend of Zelda: Ocarina of Time 3D | 60 FPS, 120 FPS, Free camera | EUR, USA, KOR |
+| Theatrhythm Final Fantasy: Curtain Call | High detail models | USA |
 | Xenoblade Chronicles 3D | High detail models | EUR, JPN |
 
 ## Custom textures with KTX1 mipmaps

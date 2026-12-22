@@ -467,7 +467,7 @@ void GPU::DecoderLoop() {
         impl->working_raised.clear();
         lock.unlock();
         const auto start = std::chrono::steady_clock::now();
-        const bool is_command = !next.is_swap && !next.is_present;
+        const bool is_command = !next.is_swap && !next.is_present && !next.is_suppressed_present;
         if (next.is_present) {
             const u64 lag = static_cast<u64>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(start - next.queued_at)
@@ -483,9 +483,17 @@ void GPU::DecoderLoop() {
             CITRA_HITCH_SCOPE(Compose);
             impl->memory.SetGpuReader(true);
             impl->renderer->ComposeFrame(next.present_vblank);
+        } else if (next.is_suppressed_present) {
+            // Keep FrameLiveness aware of display slots and VBlank cadence on suppressed Run-Ahead
+            // frames without verifying replay_stale against an unpresented frame.
+            frame_liveness->NoteSuppressedVBlank();
         } else if (next.is_swap) {
+            frame_liveness->SetRunAheadSuppressed(next.run_ahead_suppressed);
             SetBufferSwap(next.swap_screen, next.swap_info);
+            frame_liveness->SetRunAheadSuppressed(false);
         } else {
+            frame_liveness->SetRunAheadSuppressed(next.run_ahead_suppressed);
+            impl->pica.SetRunAheadSuppressed(next.run_ahead_suppressed);
             if (!next.list_copy.empty()) {
                 impl->pica.UseCommandListCopy(next.list_copy.data());
                 impl->pica.UseCalledLists(next.has_called_lists ? &next.called_lists : nullptr,
@@ -515,7 +523,9 @@ void GPU::DecoderLoop() {
             impl->pica.UseCommandListCopy(nullptr);
             impl->pica.UseCalledLists(nullptr, nullptr);
             impl->memory.DropGpuSnapshot();
-            if (impl->early_completion &&
+            frame_liveness->SetRunAheadSuppressed(false);
+            impl->pica.SetRunAheadSuppressed(false);
+            if (impl->early_completion && !next.run_ahead_suppressed &&
                 next.command.id == Service::GSP::CommandId::SubmitCmdList) {
                 // The host GPU can start on this list's drawing now, while the rest of the
                 // frame is decoded: kept until the image is composed, the whole frame's
@@ -652,6 +662,7 @@ Result GPU::Submit(const Service::GSP::Command& command) {
     item.command = command;
     item.submit_ticks = static_cast<u64>(impl->timing.GetGlobalTicks());
     item.seq = impl->queued_seq + 1;
+    item.run_ahead_suppressed = impl->run_ahead_suppress_present;
     bool may_tell_early = impl->early_completion;
     PAddr pace_target = 0;
     if (impl->early_completion) {
@@ -723,6 +734,12 @@ Result GPU::Submit(const Service::GSP::Command& command) {
                 item.list_copy.assign(bytes, bytes + readable);
                 // (Nothing but zeroes where the memory ends before that)
                 item.list_copy.resize(list_size + Pica::PicaCore::LIST_SLACK);
+                // On suppressed Run-Ahead replay frames where FrameLiveness is actively omitting
+                // proven display-only draws, still copy called sub-lists (avoiding GpuGuard
+                // CalledList volatile-page pollution), but omit vertex/index draw tracking,
+                // render-target extraction, and volatile draw-page snapshotting.
+                const bool light_suppressed_handover =
+                    item.run_ahead_suppressed && frame_liveness->ShouldSkipSuppressedHandover();
                 if ((Common::TraceMarkers::Experiments3() &
                      Common::TraceMarkers::LiveCalledLists) == 0) [[likely]] {
                     // And the lists it jumps to. Where they are is in registers that the
@@ -737,17 +754,23 @@ Result GPU::Submit(const Service::GSP::Command& command) {
                     // while the game keeps writing pages of such data: those are copied for
                     // the list, the others of that kind are not. The registers that takes are
                     // known from the last look at them on, as long as every list is followed.
-                    impl->list_scan_draws_known = impl->memory.BeginWantedCopies() &&
-                                                  (nothing_pending || impl->list_scan_draws_known);
-                    draws_followed = impl->list_scan_draws_known;
+                    if (light_suppressed_handover) {
+                        impl->list_scan_draws_known = false;
+                        draws_followed = false;
+                    } else {
+                        impl->list_scan_draws_known =
+                            impl->memory.BeginWantedCopies() &&
+                            (nothing_pending || impl->list_scan_draws_known);
+                        draws_followed = impl->list_scan_draws_known;
+                    }
                     item.has_called_lists = true;
                     const auto take_start = std::chrono::steady_clock::now();
                     item.called_lists.reserve(impl->called_lists_room);
                     item.called_bytes.reserve(impl->called_bytes_room);
-                    if (!Pica::PicaCore::TakeCalledLists(impl->memory, item.list_copy.data(),
-                                                         list_size, readable, impl->list_scan,
-                                                         draws_followed, item.called_lists,
-                                                         item.called_bytes, &impl->list_targets)) {
+                    if (!Pica::PicaCore::TakeCalledLists(
+                            impl->memory, item.list_copy.data(), list_size, readable,
+                            impl->list_scan, draws_followed, item.called_lists, item.called_bytes,
+                            light_suppressed_handover ? nullptr : &impl->list_targets)) {
                         // Too many to take along: the game goes on when they are decoded
                         may_tell_early = false;
                         impl->called_not_all++;
@@ -780,14 +803,17 @@ Result GPU::Submit(const Service::GSP::Command& command) {
         } else if (command.id != CommandId::MemoryFill) {
             pace_target = PaceTargetOf(command);
         }
+        const bool skip_list_snapshots =
+            command.id == CommandId::SubmitCmdList && item.run_ahead_suppressed &&
+            frame_liveness->ShouldSkipSuppressedHandover();
         const std::span<const std::pair<PAddr, u32>> named_writes =
             command.id == CommandId::SubmitCmdList
                 ? std::span<const std::pair<PAddr, u32>>{impl->list_targets}
                 : std::span<const std::pair<PAddr, u32>>{written};
-        impl->memory.ArmGpuReferences(command.id == CommandId::SubmitCmdList, is_transfer,
-                                      impl->queued_seq, impl->done_seq.load(), source_addr,
-                                      source_size, named_writes, draws_followed,
-                                      item.snapshot_pages, item.snapshot_bytes);
+        impl->memory.ArmGpuReferences(
+            command.id == CommandId::SubmitCmdList && !skip_list_snapshots, is_transfer,
+            impl->queued_seq, impl->done_seq.load(), source_addr, source_size, named_writes,
+            draws_followed, item.snapshot_pages, item.snapshot_bytes);
     }
     std::vector<Impl::RaisedInterrupt> tell;
     {
@@ -1032,6 +1058,35 @@ GPU::IdleToken GPU::WaitIdle(WaitReason reason) {
     return IdleToken{};
 }
 
+bool GPU::WaitIdleAndNoteDeliveries() {
+    if (!impl->decoder.joinable() || std::this_thread::get_id() == impl->decoder_id.load()) {
+        const bool had_held = render_pace.HasHeld();
+        if (had_held) {
+            FinishHeldTransfer(IdleToken{});
+        }
+        return had_held;
+    }
+    if (impl->has_pending.load()) {
+        const auto start = std::chrono::steady_clock::now();
+        const auto until = start + HANDOFF_SPIN;
+        while (impl->has_pending.load(std::memory_order_relaxed) &&
+               std::chrono::steady_clock::now() < until) {
+            SpinPause();
+        }
+        if (impl->has_pending.load()) {
+            std::unique_lock lock{impl->decoder_mutex};
+            impl->decoder_idle.wait(lock, [this] { return impl->pending == 0; });
+        }
+    }
+    const bool had_late = impl->has_raised.load(std::memory_order_acquire);
+    DeliverInterrupts();
+    const bool had_held = render_pace.HasHeld();
+    if (had_held) {
+        FinishHeldTransfer(IdleToken{});
+    }
+    return had_late || had_held;
+}
+
 void GPU::ResetHeuristics(ResetReason reason, IdleToken) {
     impl->pica.ResetHeuristics(reason == ResetReason::TitleSwitch);
     if (impl->rasterizer != nullptr) {
@@ -1042,6 +1097,7 @@ void GPU::ResetHeuristics(ResetReason reason, IdleToken) {
     }
     if (reason == ResetReason::StateLoad || reason == ResetReason::TitleSwitch) {
         work_rules->OtherWork();
+        frame_liveness->ResetRunAheadSkip();
     }
 }
 
@@ -1538,9 +1594,15 @@ void GPU::SetBufferSwap(u32 screen_id, const Service::GSP::FrameBufferInfo& info
                 render_pace.NoteShown(*left);
                 render_pace.SetStride(info.stride);
             }
-            // The game's frame ends here, whenever the decoder gets to it
-            impl->system.perf_stats->EndGameFrame();
-            Common::Hitches::NoteGameFrame();
+            // The game's frame ends here, whenever the decoder gets to it.
+            // Register suppressed Run-Ahead replay swaps separately so rollbacks do not
+            // inflate the displayed Game FPS counter (2x-3x) or hitch-tracker swap count.
+            if (impl->run_ahead_suppress_present) {
+                impl->system.perf_stats->EndRunAheadReplayFrame();
+            } else {
+                impl->system.perf_stats->EndGameFrame();
+                Common::Hitches::NoteGameFrame();
+            }
             impl->frame_ordinal = 0;
         }
         // The transfer that fills the buffer may still be on its way through the decoder:
@@ -1550,6 +1612,7 @@ void GPU::SetBufferSwap(u32 screen_id, const Service::GSP::FrameBufferInfo& info
         item.swap_screen = screen_id;
         item.swap_info = info;
         item.submit_ticks = static_cast<u64>(impl->timing.GetGlobalTicks());
+        item.run_ahead_suppressed = impl->run_ahead_suppress_present;
         impl->Queue(std::move(item));
         return;
     }
@@ -1599,8 +1662,12 @@ void GPU::SetBufferSwap(u32 screen_id, const Service::GSP::FrameBufferInfo& info
         MicroProfileFlip();
         // (Counted at hand-over where the swap came through the decoder's queue)
         if (!from_queue) {
-            impl->system.perf_stats->EndGameFrame();
-            Common::Hitches::NoteGameFrame();
+            if (impl->run_ahead_suppress_present) {
+                impl->system.perf_stats->EndRunAheadReplayFrame();
+            } else {
+                impl->system.perf_stats->EndGameFrame();
+                Common::Hitches::NoteGameFrame();
+            }
         }
         // Steps once per guest frame (top screen buffer swap).
         CITRA_TRACE_SET_COUNTER("azahar.game_frame", impl->system.perf_stats->GetGameFrameCount());
@@ -2065,7 +2132,8 @@ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
                  SCREEN_REFRESH_RATE * multiplier, present_every == 1 ? "one" : "second",
                  every_image ? ", at 60 Hz" : "");
     }
-    const bool presents = ++impl->vblank_count % present_every == 0;
+    const bool presents =
+        (++impl->vblank_count % present_every == 0) && !impl->run_ahead_suppress_present;
     impl->next_vblank_ticks =
         static_cast<u64>(impl->timing.GetGlobalTicks() + period - cycles_late);
     if (impl->early_completion && UsesDecoder() && impl->renderer->ComposesApart()) {
@@ -2088,10 +2156,18 @@ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
             render_pace.ClearFilled();
         }
         if (!presents) {
+            if (impl->run_ahead_suppress_present) {
+                Impl::QueuedCommand item{};
+                item.is_suppressed_present = true;
+                item.submit_ticks = static_cast<u64>(impl->timing.GetGlobalTicks());
+                impl->Queue(std::move(item));
+            }
             impl->timing.ScheduleEvent(period - cycles_late, impl->vblank_event);
+            impl->system.NoteRunAheadFrameBoundary();
             return;
         }
 
+        impl->system.frame_limiter.AlignRunAheadHandover();
         Impl::QueuedCommand item{};
         item.is_present = true;
         item.queued_at = std::chrono::steady_clock::now();
@@ -2102,6 +2178,7 @@ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
         impl->renderer->EndEmulatedFrame();
 
         impl->timing.ScheduleEvent(period - cycles_late, impl->vblank_event);
+        impl->system.NoteRunAheadFrameBoundary();
         return;
     }
     WaitIdle(WaitReason::VBlank);
@@ -2121,14 +2198,18 @@ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
 
     // Present renderered frame.
     if (presents) {
+        impl->system.frame_limiter.AlignRunAheadHandover();
         frame_liveness->NoteDisplay();
         CITRA_TRACE_SCOPE("VBlank::SwapBuffers");
         CITRA_HITCH_SCOPE(Compose);
         impl->renderer->SwapBuffers();
+    } else if (impl->run_ahead_suppress_present) {
+        frame_liveness->NoteSuppressedVBlank();
     }
 
     // Reschedule recurrent event
     impl->timing.ScheduleEvent(period - cycles_late, impl->vblank_event);
+    impl->system.NoteRunAheadFrameBoundary();
 }
 
 void GPU::RecreateRenderer(Frontend::EmuWindow& emu_window, Frontend::EmuWindow* secondary_window) {
@@ -2182,7 +2263,7 @@ void GPU::ReleaseRenderer() {
     LOG_INFO(HW_GPU, "Renderer released for context destroy");
 }
 
-void GPU::PrepareForStateLoad() {
+void GPU::PrepareForStateLoad(bool for_run_ahead) {
     const IdleToken idle = WaitIdle();
     if (impl->vblank_event) {
         impl->timing.UnscheduleEvent(impl->vblank_event, 0);
@@ -2191,13 +2272,27 @@ void GPU::PrepareForStateLoad() {
     impl->signal_interrupt = nullptr;
     impl->deliver_interrupt = nullptr;
     impl->pica.SetInterruptHandler(impl->signal_interrupt);
+    impl->presents_queued = 0;
+    impl->presents_done.store(0);
+    impl->frame_ordinal = 0;
+    if (for_run_ahead) {
+        // Preserve learned early-completion tables, list-scan state, and display refresh phase
+        // across Run-Ahead rollbacks so the canonical frame continues receiving early P3D/PPF
+        // completions instead of stalling until VBlank and dropping guest buffer swaps.
+        {
+            std::scoped_lock lock{impl->decoder_mutex};
+            impl->raised.clear();
+            impl->has_raised.store(false);
+            impl->working_raised.clear();
+        }
+        render_pace.ReleaseHeld();
+        render_pace.ClearFilled();
+        return;
+    }
     impl->next_vblank_ticks = 0;
     impl->vblank_count = 0;
     impl->refresh_multiplier = 1;
     impl->present_every = 1;
-    impl->presents_queued = 0;
-    impl->presents_done.store(0);
-    impl->frame_ordinal = 0;
     impl->list_scan = {};
     impl->list_scan_draws_known = false;
     {
@@ -2216,6 +2311,25 @@ void GPU::PrepareForStateLoad() {
     FinishHeldTransfer(idle);
 }
 
+void GPU::PrepareForRunAheadAfterTimingRestore() {
+    const IdleToken idle = WaitIdle();
+    (void)idle;
+    impl->signal_interrupt = nullptr;
+    impl->deliver_interrupt = nullptr;
+    impl->pica.SetInterruptHandler(impl->signal_interrupt);
+    impl->presents_queued = 0;
+    impl->presents_done.store(0);
+    impl->frame_ordinal = 0;
+    {
+        std::scoped_lock lock{impl->decoder_mutex};
+        impl->raised.clear();
+        impl->has_raised.store(false);
+        impl->working_raised.clear();
+    }
+    render_pace.ReleaseHeld();
+    render_pace.ClearFilled();
+}
+
 void GPU::RebindTiming() {
     impl->vblank_event = impl->timing.RegisterEvent(
         "GPU::VBlankCallback",
@@ -2224,6 +2338,67 @@ void GPU::RebindTiming() {
     if (impl->early_completion) {
         impl->memory.TrackGpuReferences(true);
     }
+}
+
+void GPU::SyncNextVBlankTicks() {
+    const u32 multiplier = std::max<u32>(1u, impl->refresh_multiplier);
+    const s64 period = static_cast<s64>(FRAME_TICKS / multiplier);
+    impl->next_vblank_ticks = static_cast<u64>(impl->timing.GetGlobalTicks() + period);
+}
+
+void GPU::SetRunAheadSuppressPresent(bool suppress) {
+    impl->run_ahead_suppress_present = suppress;
+    if (!UsesDecoder()) {
+        frame_liveness->SetRunAheadSuppressed(suppress);
+        impl->pica.SetRunAheadSuppressed(suppress);
+    }
+}
+
+bool GPU::IsRunAheadSuppressPresent() const {
+    return impl->run_ahead_suppress_present;
+}
+
+void GPU::InvalidateRunAheadPages(std::span<const Core::RunAheadRamDelta::RestoredPage> pages) {
+    if (pages.empty()) {
+        return;
+    }
+    const IdleToken idle = WaitIdle();
+    (void)idle;
+    // Coalesce contiguous 4 KiB pages into larger spans to minimize RasterizerCache lookups.
+    for (std::size_t i = 0; i < pages.size();) {
+        if (!pages[i].gpu_visible || pages[i].paddr == 0) {
+            ++i;
+            continue;
+        }
+        const PAddr start = pages[i].paddr;
+        u32 total_size = pages[i].size;
+        ++i;
+        while (i < pages.size() && pages[i].gpu_visible &&
+               pages[i].paddr == start + total_size) {
+            total_size += pages[i].size;
+            ++i;
+        }
+        impl->rasterizer->InvalidateRegion(start, total_size);
+    }
+}
+
+void GPU::SaveRunAheadState(Core::RunAheadWriter& w) {
+    const IdleToken idle = WaitIdle();
+    (void)idle;
+    impl->pica.SaveRunAhead(w);
+}
+
+bool GPU::LoadRunAheadState(Core::RunAheadReader& r) {
+    const IdleToken idle = WaitIdle();
+    (void)idle;
+    if (!impl->pica.LoadRunAhead(r)) {
+        return false;
+    }
+    impl->pica.vs_setup.uniforms_dirty = true;
+    impl->pica.vs_setup.cached_shader = nullptr;
+    impl->pica.gs_setup.uniforms_dirty = true;
+    impl->pica.gs_setup.cached_shader = nullptr;
+    return true;
 }
 
 template <class Archive>

@@ -52,6 +52,10 @@ public:
      */
     void ConnectionClosed();
 
+    u32 GetActiveSessions() const {
+        return active_sessions;
+    }
+
 private:
     KernelSystem& kernel;
     std::shared_ptr<ServerPort> server_port; ///< ServerPort associated with this client port.

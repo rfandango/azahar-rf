@@ -13,6 +13,7 @@
 #include "common/bit_field.h"
 #include "common/common_types.h"
 #include "common/thread.h"
+#include "core/heuristics/auto_frame_delay_policy.h"
 
 namespace Core {
 
@@ -55,6 +56,10 @@ public:
         double system_fps;
         /// Game FPS (GSP frame submissions) in Hz
         double game_fps;
+        /// Run-Ahead suppressed replay frame rate in Hz (counted separately from game_fps)
+        double run_ahead_replay_fps = 0;
+        /// Active Run-Ahead depth in frames (0 = inactive, 1 = 1f, 2 = 2f)
+        u32 run_ahead_depth = 0;
         /// Walltime in seconds, between guest vblank events
         double time_vblank_interval;
         // Walltime in seconds of the vblank interval spent in SVC processing, excluding GPU and IPC
@@ -87,6 +92,15 @@ public:
     void BeginSystemFrame();
     void EndSystemFrame();
     void EndGameFrame();
+    void EndRunAheadReplayFrame();
+
+    void NotePresentedSystemTime(std::chrono::microseconds current_system_time_us) {
+        last_presented_system_us.store(current_system_time_us.count(), std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] std::chrono::microseconds LastPresentedSystemTimeUs() const {
+        return std::chrono::microseconds{last_presented_system_us.load(std::memory_order_relaxed)};
+    }
 
     Results GetAndResetStats(std::chrono::microseconds current_system_time_us);
 
@@ -152,8 +166,12 @@ private:
     u32 system_frames = 0;
     /// Cumulative number of game frames (GSP frame submissions) since last reset
     u32 game_frames = 0;
+    /// Cumulative number of suppressed Run-Ahead replay frames since last reset
+    u32 run_ahead_replay_frames = 0;
     /// Number of game frames since the emulation started, without resets.
     u64 total_game_frames = 0;
+    /// Monotonic emulated timestamp captured on presented VBlanks (never dips mid-rollback)
+    std::atomic<s64> last_presented_system_us{0};
     /// Cumulative number of transmitted artic base traffic
     std::atomic<u32> artic_transmitted = 0;
     // System events that affect performance
@@ -248,6 +266,34 @@ public:
         return pacing_scale.load(std::memory_order_relaxed);
     }
 
+    void SetPacingActive(bool active) {
+        pacing_active.store(active, std::memory_order_relaxed);
+    }
+
+    /**
+     * Reserves a minimum work budget in AutoFrameDelay (e.g. Run-Ahead rollback headroom) so
+     * low-latency pacing wakes early enough to absorb an input-changed rollback without missing
+     * the VBlank deadline. Pass 0 when Run-Ahead is inactive.
+     */
+    void SetRunAheadWorkBudget(std::chrono::microseconds budget) {
+        run_ahead_work_budget_us.store(std::max<s64>(0, budget.count()), std::memory_order_relaxed);
+    }
+
+    /**
+     * Advances the limiter's emulated time origin past a suppressed Run-Ahead priming frame so
+     * the next presented frame measures a single host VBlank period (16.67 ms) instead of 2x.
+     */
+    void SyncEmulatedTime(std::chrono::microseconds current_system_time_us) {
+        previous_system_time_us = current_system_time_us;
+    }
+
+    /**
+     * Aligns early calm Run-Ahead frames to the AutoFrameDelay hand-over deadline right before
+     * queuing present so calm and rollback frames arrive at FramePacer on a constant cadence.
+     * No-op when low-latency pacing or Run-Ahead headroom is inactive.
+     */
+    void AlignRunAheadHandover();
+
     /**
      * How fast emulated time has been passing lately, relative to real time: 1 when the
      * emulation keeps up, less when it does not. Measured over a second or so in a way that
@@ -282,6 +328,11 @@ private:
 
     /// Factor on the speed limit, see SetPacingScale
     std::atomic<double> pacing_scale{1.0};
+    std::atomic<bool> pacing_active{false};
+    std::atomic<s64> run_ahead_work_budget_us{0};
+    std::chrono::microseconds last_handover_align_us{0};
+    bool low_latency_was_enabled = false;
+    AutoFrameDelayPolicy auto_frame_delay;
 
     // Measuring the speed of the emulation: over stretches of emulated frames that begin and
     // end where the emulation is least behind

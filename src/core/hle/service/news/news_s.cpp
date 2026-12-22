@@ -10,7 +10,7 @@ SERIALIZE_EXPORT_IMPL(Service::NEWS::NEWS_S)
 namespace Service::NEWS {
 
 NEWS_S::NEWS_S(std::shared_ptr<Module> news) : Module::Interface(std::move(news), "news:s", 2) {
-    const FunctionInfo functions[] = {
+    static constexpr FunctionInfo functions[] = {
         // clang-format off
         {0x0001, &NEWS_S::AddNotificationSystem, "AddNotification"},
         {0x0004, &NEWS_S::ResetNotifications, "ResetNotifications"},

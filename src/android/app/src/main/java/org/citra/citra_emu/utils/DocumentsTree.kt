@@ -129,6 +129,13 @@ class DocumentsTree {
                 try {
                     val createdDir =
                         FileUtil.createDir(current.uri.toString(), component) ?: return null
+                    if (!createdDir.name.equals(component, ignoreCase = true)) {
+                        // SAF auto-suffixed the name (e.g. "config (1)") because `component`
+                        // already exists on disk despite child enumeration missing it. Clean up
+                        // the accidental duplicate instead of writing into a shadow folder.
+                        createdDir.delete()
+                        return null
+                    }
                     child = DocumentsNode(createdDir, true).apply {
                         parent = current
                     }

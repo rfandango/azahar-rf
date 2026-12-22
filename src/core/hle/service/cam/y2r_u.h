@@ -204,6 +204,10 @@ public:
     explicit Y2R_U(Core::System& system);
     ~Y2R_U() override;
 
+    std::string_view GetRunAheadFamily(std::string_view) const override {
+        return "cam";
+    }
+
 private:
     void SetInputFormat(Kernel::HLERequestContext& ctx);
     void GetInputFormat(Kernel::HLERequestContext& ctx);
@@ -368,3 +372,4 @@ void InstallInterfaces(Core::System& system);
 
 SERVICE_CONSTRUCT(Service::Y2R::Y2R_U)
 BOOST_CLASS_EXPORT_KEY(Service::Y2R::Y2R_U)
+BOOST_CLASS_VERSION(Service::Y2R::Y2R_U, 1)

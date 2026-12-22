@@ -76,8 +76,10 @@ public:
 
     /// Fills `buffer` with `num_frames` stereo frames from the queue, which is being filled at
     /// `production_speed` times the nominal rate. Audio thread.
+    /// When `run_ahead_depth > 0`, audio arrives in 16.67 ms VBlank bursts with `run_ahead_depth`
+    /// speculative frames in flight, so the adaptive margin floor scales with depth cleanly.
     Result Render(OutputFifo& fifo, s16* buffer, std::size_t num_frames, double production_speed,
-                  Refill refill = Refill{nullptr, nullptr});
+                  Refill refill = Refill{nullptr, nullptr}, u32 run_ahead_depth = 0);
 
 private:
     enum class State {
@@ -92,8 +94,9 @@ private:
 
     /// Takes the next frame of the queue into the resampling filter. False if there is none.
     bool TakeInputFrame();
-    void UpdateRate(std::size_t waiting, std::size_t num_frames, double production_speed);
-    void UpdateMargin(std::size_t left, std::size_t num_frames);
+    void UpdateRate(std::size_t waiting, std::size_t num_frames, double production_speed,
+                    u32 run_ahead_depth);
+    void UpdateMargin(std::size_t left, std::size_t num_frames, u32 run_ahead_depth);
 
     State state = State::Waiting;
     /// Frames popped from the queue that the filter has not taken in yet

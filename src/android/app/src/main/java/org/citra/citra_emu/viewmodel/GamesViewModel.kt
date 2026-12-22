@@ -4,22 +4,17 @@
 
 package org.citra.citra_emu.viewmodel
 
-import android.net.Uri
-import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import androidx.preference.PreferenceManager
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.decodeFromString
-import kotlinx.serialization.json.Json
-import org.citra.citra_emu.CitraApplication
 import org.citra.citra_emu.model.Game
 import org.citra.citra_emu.utils.GameHelper
+import org.citra.citra_emu.utils.GameMetadataCache
 
 class GamesViewModel : ViewModel() {
     val games get() = _games.asStateFlow()
@@ -41,31 +36,17 @@ class GamesViewModel : ViewModel() {
     private val _searchFocused = MutableStateFlow(false)
 
     init {
-        // Retrieve list of cached games
-        val storedGames = PreferenceManager.getDefaultSharedPreferences(CitraApplication.appContext)
-            .getStringSet(GameHelper.KEY_GAMES, emptySet())
-        if (storedGames!!.isNotEmpty()) {
-            val deserializedGames = mutableSetOf<Game>()
-            storedGames.forEach {
-                val game: Game
-                try {
-                    game = Json.decodeFromString(it)
-                } catch (ignored: Exception) {
-                    return@forEach
-                }
-
-                val gameExists =
-                    DocumentFile.fromSingleUri(CitraApplication.appContext, Uri.parse(game.path))
-                        ?.exists()
-                if (gameExists == true) {
-                    deserializedGames.add(game)
-                } else if (game.isInstalled) {
-                    deserializedGames.add(game)
-                }
+        _isReloading.value = true
+        viewModelScope.launch {
+            val cachedGames = withContext(Dispatchers.IO) {
+                GameMetadataCache.loadInitialGames()
             }
-            setGames(deserializedGames.toList())
+            if (cachedGames.isNotEmpty() && _games.value.isEmpty()) {
+                GameHelper.cachedGameList = cachedGames.toMutableList()
+                setGames(cachedGames)
+            }
+            runReloadLoop(directoryChanged = false)
         }
-        reloadGames(false)
     }
 
     fun setGames(games: List<Game>) {
@@ -83,7 +64,36 @@ class GamesViewModel : ViewModel() {
             }
         }
 
-        _games.value = filteredList
+        if (!sameGameList(_games.value, filteredList)) {
+            _games.value = filteredList
+        }
+    }
+
+    private fun sameGameList(a: List<Game>, b: List<Game>): Boolean {
+        if (a.size != b.size) return false
+        for (i in a.indices) {
+            val x = a[i]
+            val y = b[i]
+            if (x.path != y.path ||
+                x.title != y.title ||
+                x.description != y.description ||
+                x.company != y.company ||
+                x.regions != y.regions ||
+                x.titleId != y.titleId ||
+                x.mediaType != y.mediaType ||
+                x.filename != y.filename ||
+                x.fileType != y.fileType ||
+                x.isCompressed != y.isCompressed ||
+                x.isInstalled != y.isInstalled ||
+                x.isSystemTitle != y.isSystemTitle ||
+                x.isVisibleSystemTitle != y.isVisibleSystemTitle ||
+                x.valid != y.valid ||
+                !x.icon.contentEquals(y.icon)
+            ) {
+                return false
+            }
+        }
+        return true
     }
 
     fun setSearchedGames(games: List<Game>) {
@@ -113,19 +123,27 @@ class GamesViewModel : ViewModel() {
         _isReloading.value = true
 
         viewModelScope.launch {
-            var swapData = directoryChanged
+            runReloadLoop(directoryChanged)
+        }
+    }
+
+    private suspend fun runReloadLoop(directoryChanged: Boolean) {
+        var swapData = directoryChanged
+        try {
             do {
                 reloadAgain = false
-                withContext(Dispatchers.IO) {
-                    setGames(GameHelper.getGames())
+                val scannedGames = withContext(Dispatchers.IO) {
+                    GameHelper.getGames()
                 }
+                setGames(scannedGames)
                 swapData = swapData || reloadAgain
             } while (reloadAgain)
+        } finally {
             _isReloading.value = false
+        }
 
-            if (swapData) {
-                setShouldSwapData(true)
-            }
+        if (swapData) {
+            setShouldSwapData(true)
         }
     }
 }

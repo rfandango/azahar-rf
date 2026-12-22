@@ -10,6 +10,7 @@
 #include <future>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <boost/container/small_vector.hpp>
 #include <boost/serialization/export.hpp>
@@ -68,6 +69,30 @@ public:
      * @param server_session ServerSession associated with the connection.
      */
     virtual void ClientDisconnected(std::shared_ptr<ServerSession> server_session);
+
+    /// Run-Ahead checkpoint metadata & host-resource transfer hooks.
+    /// Services with cross-prefix shared modules, background timing events, or live host handles
+    /// override these locally instead of maintaining centralized name tables in SM / Core::System.
+    virtual std::string_view GetRunAheadFamily(std::string_view port_name) const {
+        const auto pos = port_name.find(':');
+        return pos == std::string_view::npos ? port_name : port_name.substr(0, pos);
+    }
+    virtual bool IsAlwaysActiveForRunAhead() const {
+        return false;
+    }
+    virtual bool NeedsRunAheadHostTransfer() const {
+        return false;
+    }
+    virtual const void* GetRunAheadModuleKey() const {
+        return this;
+    }
+    virtual void TransferHostStateFrom(SessionRequestHandler& prev) {}
+
+    /// Called once after a full savestate load (`.cst`) to reopen/restart live host resources
+    /// (e.g. camera capture, microphone stream) that are deferred out of `serialize()`.
+    /// Not called on Run-Ahead rollbacks, which transfer already-open resources via
+    /// `TransferHostStateFrom()`.
+    virtual void ReconcileHostResourcesAfterStateLoad() {}
 
     /// Empty placeholder structure for services with no per-session data. The session data classes
     /// in each service must inherit from this.

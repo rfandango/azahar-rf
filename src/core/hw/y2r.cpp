@@ -108,6 +108,14 @@ static void SendData(Memory::MemorySystem& memory, const u32* input, ConversionB
                      int amount_of_data, u8 alpha) {
 
     u8* output = memory.GetPointer(buf.address);
+    if (memory.HasRunAheadRamDelta() && output != nullptr && amount_of_data > 0) [[unlikely]] {
+        const std::size_t out_bytes =
+            static_cast<std::size_t>(buf.image_size) +
+            (buf.transfer_unit > 0
+                 ? (static_cast<std::size_t>(buf.image_size) / buf.transfer_unit) * buf.gap
+                 : 0);
+        memory.RecordRunAheadWritePtr(output, out_bytes);
+    }
 
     while (amount_of_data > 0) {
         u8* unit_end = output + buf.transfer_unit;

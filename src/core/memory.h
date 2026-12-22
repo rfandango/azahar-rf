@@ -28,6 +28,9 @@ class Process;
 
 namespace Core {
 class System;
+class RunAheadRamDelta;
+class RunAheadReader;
+class RunAheadWriter;
 }
 
 namespace AudioCore {
@@ -1008,6 +1011,50 @@ public:
     /// Zero-cost fast path when no page in the range carries a rasterizer or GPU-guard mark.
     void InvalidatePhysicalRegion(PAddr addr, u32 size);
 
+    /// Binds/unbinds the active Run-Ahead dirty-page undo log (nullptr when inactive).
+    void SetRunAheadRamDelta(Core::RunAheadRamDelta* delta);
+    [[nodiscard]] Core::RunAheadRamDelta* GetRunAheadRamDelta() const noexcept {
+        return run_ahead_ram_ptr;
+    }
+    [[nodiscard]] bool HasRunAheadRamDelta() const noexcept {
+        return run_ahead_ram_ptr != nullptr;
+    }
+
+    /// Configures a RunAheadRamDelta with FCRAM, VRAM, N3DS extra RAM, and DSP RAM regions.
+    void ConfigureRunAheadRamDelta(Core::RunAheadRamDelta& delta) const;
+
+    /// Updates a RunAheadRamDelta's hardware write-protection FaultView to the current page table.
+    void UpdateRunAheadFaultView(Core::RunAheadRamDelta& delta) const;
+
+    /// Records a host/HLE/GPU write into guest RAM during Run-Ahead speculation (inline no-op
+    /// when inactive so callers pay zero function-call overhead when Run-Ahead is off).
+    void RecordRunAheadWritePtr(const void* ptr, std::size_t size) const {
+        if (run_ahead_ram_ptr != nullptr) [[unlikely]] {
+            RecordRunAheadWritePtrSlow(ptr, size);
+        }
+    }
+    void RecordRunAheadWritePAddr(PAddr addr, u32 size) const {
+        if (run_ahead_ram_ptr != nullptr) [[unlikely]] {
+            RecordRunAheadWritePAddrSlow(addr, size);
+        }
+    }
+
+    /// Flat binary Run-Ahead checkpoint save/restore (guest RAM bytes are tracked by
+    /// RunAheadRamDelta and PageTables stay live in place).
+    void SaveRunAheadState(Core::RunAheadWriter& w) const;
+    bool LoadRunAheadState(Core::RunAheadReader& r);
+
+    /// Returns true while this MemorySystem is inside a lightweight Run-Ahead checkpoint
+    /// (controlled by `Core::RunAheadCheckpointContext::Scope`).
+    [[nodiscard]] bool IsRunAheadCheckpointMode() const;
+    [[nodiscard]] u32 GetPreservedPageTableIndex(const std::shared_ptr<PageTable>& pt) const;
+    [[nodiscard]] std::shared_ptr<PageTable> GetPreservedPageTable(u32 index) const;
+
+    /// Thread-local active PageTable preservation helpers for serializers without a
+    /// MemorySystem& reference (backed by `Core::RunAheadCheckpointContext`).
+    [[nodiscard]] static u32 ActivePreservedPageTableIndex(const std::shared_ptr<PageTable>& pt);
+    [[nodiscard]] static std::shared_ptr<PageTable> ActivePreservedPageTable(u32 index);
+
     /// For a rasterizer-accessible PAddr, gets a list of all possible VAddr
     std::vector<VAddr> PhysicalToVirtualAddressForRasterizer(PAddr addr);
 
@@ -1117,8 +1164,12 @@ private:
     void ApplyReadThrough(PageTable& page_table, VAddr vaddr);
 
 private:
+    void RecordRunAheadWritePtrSlow(const void* ptr, std::size_t size) const;
+    void RecordRunAheadWritePAddrSlow(PAddr addr, u32 size) const;
+
     class Impl;
     std::unique_ptr<Impl> impl;
+    Core::RunAheadRamDelta* run_ahead_ram_ptr = nullptr;
 
     friend class boost::serialization::access;
     template <class Archive>

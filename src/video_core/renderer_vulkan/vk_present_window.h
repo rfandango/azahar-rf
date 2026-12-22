@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include "common/polyfill_thread.h"
@@ -25,6 +26,7 @@ class Instance;
 class Swapchain;
 class Scheduler;
 class RenderManager;
+class FrontBuffer;
 
 /// What a frame is drawn into: an image apart that is then copied into one of the swapchain, or
 /// that one itself (PresentWindow::DrawsIntoSwapchain)
@@ -131,6 +133,10 @@ public:
         return pacer.SpeedScale();
     }
 
+    bool IsPacingActive() const {
+        return pacer.IsActive();
+    }
+
     /// This is called to notify the rendering backend of a surface change
     void NotifySurfaceChanged();
 
@@ -230,6 +236,7 @@ private:
     /// Whether this is the window whose images are paced and followed by the hitch tracker
     bool is_main_window{};
     VideoCore::FramePacer pacer;
+    std::unique_ptr<FrontBuffer> front_buffer;
     /// Whether the swapchain shows every image and tells when, which pacing needs
     std::atomic_bool can_pace{};
     u32 next_present_id{};

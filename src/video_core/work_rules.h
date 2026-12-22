@@ -261,6 +261,9 @@ public:
     /// The piece of work just voted on counts as done, whatever this rule made of it: one of
     /// the rules found its result to be there already
     virtual void OnDone() {}
+    /// The piece of work just voted on was left out as unseen (not carried out, and no rule
+    /// found its result to be there already)
+    virtual void OnUnseen() {}
     /// Something that the rules are not asked about is about to write what the GPU draws to:
     /// the result of a command list put back in place of its draws
     virtual void OnOtherWork() {}

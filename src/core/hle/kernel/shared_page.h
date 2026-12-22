@@ -131,6 +131,12 @@ public:
     /// Gets the system time in milliseconds since the year 1900.
     u64 GetSystemTimeSince1900() const;
 
+    /// Lightweight tag constructor used by Boost deserialization: skips `memset`,
+    /// `std::localtime()`, and initial `ScheduleEvent` because `serialize()` + `Core::Timing`
+    /// immediately populate all state.
+    struct DeserializeTag {};
+    Handler(Core::Timing& timing, DeserializeTag);
+
 private:
     void UpdateTimeCallback(std::uintptr_t user_data, int cycles_late);
     Core::Timing& timing;

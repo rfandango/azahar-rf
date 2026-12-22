@@ -489,3 +489,85 @@ TEST_CASE("WorkRules chain: Redundant notifies other rules via OnDone",
     CHECK(unseen->done_calls == 1);
     CHECK(redundant->done_calls == 1);
 }
+
+TEST_CASE("WorkRules chain: unseen mid-run copy does not abort RepeatedEyeRule (order-independent)",
+          "[video_core][work_rules]") {
+    class CopyVoteRule final : public WorkRule {
+    public:
+        bool vote_unseen{true};
+        const char* Name() const override {
+            return "copy_voter";
+        }
+        const char* Why() const override {
+            return "unseen copy";
+        }
+        Vote OnDraw(DrawFacts&) override {
+            return Vote::Carry;
+        }
+        Vote OnTransfer(const TransferFacts& facts) override {
+            return (vote_unseen && facts.dest == 0x181DED00) ? Vote::Unseen : Vote::Carry;
+        }
+    };
+
+    constexpr PAddr TARGET = 0x180F8000;
+    constexpr u32 TARGET_SIZE = 240 * 400 * 4;
+    constexpr PAddr LEFT_EYE = 0x18200000;
+    constexpr PAddr RIGHT_EYE = 0x18300000;
+    constexpr PAddr COPY_DST = 0x181DED00;
+    const auto top_fb = MakeTopEyes(LEFT_EYE, RIGHT_EYE);
+    Pica::DisplayTransferConfig xfer_cfg{};
+    const TransferFacts to_left{TARGET, TARGET + TARGET_SIZE, LEFT_EYE, LEFT_EYE + TARGET_SIZE,
+                                xfer_cfg};
+    const TransferFacts to_right{TARGET, TARGET + TARGET_SIZE, RIGHT_EYE, RIGHT_EYE + TARGET_SIZE,
+                                 xfer_cfg};
+    const TransferFacts mid_copy{TARGET + 0xAF80, TARGET + 0x2AF80, COPY_DST, COPY_DST + 0x20000,
+                                 xfer_cfg};
+
+    for (bool voter_first : {true, false}) {
+        WorkRules rules;
+        CopyVoteRule* voter = nullptr;
+        if (voter_first) {
+            voter = rules.Add(std::make_unique<CopyVoteRule>());
+            rules.Add(std::make_unique<RepeatedEyeRule>());
+        } else {
+            rules.Add(std::make_unique<RepeatedEyeRule>());
+            voter = rules.Add(std::make_unique<CopyVoteRule>());
+        }
+        rules.EndFrame(FrameFacts{top_fb, true});
+
+        auto run_frame = [&] {
+            int skipped_right = 0;
+            auto c1 = MakeDraw(TARGET, 100, true);
+            auto d1 = MakeDraw(TARGET, 200, false);
+            auto hud1 = MakeDraw(TARGET, 300, false);
+            CHECK_FALSE(rules.LeavesOutDraw(c1));
+            CHECK_FALSE(rules.LeavesOutDraw(d1));
+            CHECK_FALSE(rules.LeavesOutDraw(hud1));
+            CHECK_FALSE(rules.LeavesOutTransfer(to_left));
+
+            auto c2 = MakeDraw(TARGET, 100, true);
+            auto d2 = MakeDraw(TARGET, 200, false);
+            auto hud2 = MakeDraw(TARGET, 300, false);
+            skipped_right += rules.LeavesOutDraw(c2) ? 1 : 0;
+            skipped_right += rules.LeavesOutDraw(d2) ? 1 : 0;
+            CHECK(rules.LeavesOutTransfer(mid_copy) == voter->vote_unseen);
+            skipped_right += rules.LeavesOutDraw(hud2) ? 1 : 0;
+            CHECK_FALSE(rules.LeavesOutTransfer(to_right));
+            rules.EndFrame(FrameFacts{top_fb, true});
+            return skipped_right;
+        };
+
+        // 4 learning frames with unseen mid-run copy -> RepeatedEyeRule learns cleanly.
+        for (int i = 0; i < 4; ++i) {
+            CHECK(run_frame() == 0);
+        }
+        // Frame 5: all 3 right-eye draws skipped despite mid-run unseen texcopy!
+        CHECK(run_frame() == 3);
+
+        // Once the mid-run copy becomes live (Vote::Carry), RepeatedEyeRule aborts at hud2
+        // and stops skipping on subsequent frames.
+        voter->vote_unseen = false;
+        CHECK(run_frame() == 2); // c2, d2 before live copy; hud2 runs and resets frames_alike
+        CHECK(run_frame() == 0);
+    }
+}

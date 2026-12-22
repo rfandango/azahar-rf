@@ -48,6 +48,7 @@ void CheckNew3DS(IPC::RequestBuilder& rb);
 class Module final {
 public:
     explicit Module(Core::System& system_);
+    Module(Core::System& system_, Service::DeserializeTag);
     ~Module() = default;
 
     static u16 GetPlayCoins();

@@ -5,6 +5,7 @@
 #include <atomic>
 #include <utility>
 #include <boost/serialization/array.hpp>
+#include <boost/serialization/binary_object.hpp>
 #include <boost/serialization/shared_ptr.hpp>
 #include "common/archives.h"
 #include "common/assert.h"
@@ -13,6 +14,7 @@
 #include "core/hle/kernel/handle_table.h"
 #include "core/hle/kernel/process.h"
 #include "core/hle/kernel/thread.h"
+#include "core/memory.h"
 
 SERIALIZE_EXPORT_IMPL(Kernel::HandleTable)
 
@@ -108,7 +110,41 @@ void HandleTable::Clear() {
 }
 
 template <class Archive>
-void HandleTable::serialize(Archive& ar, const unsigned int) {
+void HandleTable::serialize(Archive& ar, const unsigned int file_version) {
+    if (file_version >= 1) {
+        if constexpr (Archive::is_saving::value) {
+            u16 count = 0;
+            for (u16 i = 0; i < MAX_COUNT; ++i) {
+                if (objects[i] != nullptr) {
+                    ++count;
+                }
+            }
+            ar << count;
+            for (u16 i = 0; i < MAX_COUNT; ++i) {
+                if (objects[i] != nullptr) {
+                    ar << i;
+                    ar << objects[i];
+                }
+            }
+        } else {
+            objects.fill(nullptr);
+            u16 count = 0;
+            ar >> count;
+            for (u16 k = 0; k < count; ++k) {
+                u16 slot = 0;
+                ar >> slot;
+                ar >> objects[slot];
+            }
+        }
+        ar& boost::serialization::make_binary_object(generations.data(),
+                                                     generations.size() * sizeof(u16));
+        ar & next_generation;
+        ar & next_free_slot;
+        if constexpr (Archive::is_loading::value) {
+            epoch = NewEpoch();
+        }
+        return;
+    }
     ar & objects;
     ar & generations;
     ar & next_generation;

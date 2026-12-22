@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 #include <boost/serialization/array.hpp>
+#include <boost/serialization/binary_object.hpp>
 #include <boost/serialization/deque.hpp>
 #include <boost/serialization/priority_queue.hpp>
 #include <boost/serialization/vector.hpp>
@@ -18,6 +19,7 @@
 #include "audio_core/hle/filter.h"
 #include "audio_core/interpolate.h"
 #include "common/common_types.h"
+#include "core/run_ahead_archive.h"
 
 namespace Memory {
 class MemorySystem;
@@ -119,6 +121,107 @@ public:
      * @param intermediate_mix_id The id of the intermediate mix whose gains we are using.
      */
     void MixInto(QuadFrame32& dest, std::size_t intermediate_mix_id);
+
+    void SaveRunAhead(Core::RunAheadWriter& w) const {
+        // Always persist all voice configuration and live DSP state (~280 B/source) even when
+        // idle so rolling back a speculatively-activated voice never wipes pre-configured
+        // adpcm_coeffs, gain, filters, format, or rate_multiplier.
+        w.WritePod(state.enabled);
+        w.WritePod(state.sync_count);
+        w.WritePod(state.gain);
+        w.WritePod(state.gain_ramp_start);
+        w.WritePod(state.gain_ramp_active);
+        struct ExposedQueue : std::priority_queue<Buffer, std::vector<Buffer>, BufferOrder> {
+            static const std::vector<Buffer>& Container(
+                const std::priority_queue<Buffer, std::vector<Buffer>, BufferOrder>& q) {
+                return static_cast<const ExposedQueue&>(q).c;
+            }
+        };
+        w.WriteVectorPod(ExposedQueue::Container(state.input_queue));
+        w.WritePod(state.mono_or_stereo);
+        w.WritePod(state.format);
+        w.WritePod(state.current_sample_number);
+        w.WritePod(state.current_buffer_physical_address);
+        w.WritePod(state.current_buffer_length);
+        w.WritePod(state.current_buffer_mono_or_stereo);
+        w.WritePod(state.current_buffer_format);
+        w.WritePod(state.current_buffer_is_looping);
+        const u32 count = static_cast<u32>(state.current_buffer.size());
+        w.WritePod(count);
+        if (count > 0) {
+            using Sample = AudioInterp::StereoBuffer16::value_type;
+            static_assert(std::is_trivially_copyable_v<Sample>);
+            auto* dst =
+                reinterpret_cast<Sample*>(w.ReserveBytes(static_cast<std::size_t>(count) *
+                                                         sizeof(Sample)));
+            std::copy(state.current_buffer.begin(), state.current_buffer.end(), dst);
+        }
+        w.WritePod(state.buffer_update);
+        w.WritePod(state.last_buffer_id);
+        w.WritePod(state.current_buffer_id);
+        w.WritePod(state.adpcm_coeffs);
+        w.WritePod(state.adpcm_state);
+        w.WritePod(state.rate_multiplier);
+        w.WritePod(state.interpolation_mode);
+        w.WritePod(state.interp_state);
+        state.filters.SaveRunAhead(w);
+        w.WritePod(frames_to_wait);
+        w.WritePod(waiting);
+        if (state.enabled || waiting) {
+            w.WritePod(current_frame);
+        }
+    }
+
+    bool LoadRunAhead(Core::RunAheadReader& r) {
+        if (!r.ReadPod(state.enabled) || !r.ReadPod(state.sync_count) ||
+            !r.ReadPod(state.gain) || !r.ReadPod(state.gain_ramp_start) ||
+            !r.ReadPod(state.gain_ramp_active)) {
+            return false;
+        }
+        struct ExposedQueue : std::priority_queue<Buffer, std::vector<Buffer>, BufferOrder> {
+            static std::vector<Buffer>& Container(
+                std::priority_queue<Buffer, std::vector<Buffer>, BufferOrder>& q) {
+                return static_cast<ExposedQueue&>(q).c;
+            }
+        };
+        if (!r.ReadVectorPod(ExposedQueue::Container(state.input_queue)) ||
+            !r.ReadPod(state.mono_or_stereo) || !r.ReadPod(state.format) ||
+            !r.ReadPod(state.current_sample_number) ||
+            !r.ReadPod(state.current_buffer_physical_address) ||
+            !r.ReadPod(state.current_buffer_length) ||
+            !r.ReadPod(state.current_buffer_mono_or_stereo) ||
+            !r.ReadPod(state.current_buffer_format) ||
+            !r.ReadPod(state.current_buffer_is_looping)) {
+            return false;
+        }
+        u32 count = 0;
+        if (!r.ReadPod(count)) {
+            return false;
+        }
+        if (count > 0) {
+            using Sample = AudioInterp::StereoBuffer16::value_type;
+            const auto* src = reinterpret_cast<const Sample*>(
+                r.ConsumeBytes(static_cast<std::size_t>(count) * sizeof(Sample)));
+            if (!src) {
+                return false;
+            }
+            state.current_buffer.assign(src, src + count);
+        } else {
+            state.current_buffer.clear();
+        }
+        if (!r.ReadPod(state.buffer_update) || !r.ReadPod(state.last_buffer_id) ||
+            !r.ReadPod(state.current_buffer_id) || !r.ReadPod(state.adpcm_coeffs) ||
+            !r.ReadPod(state.adpcm_state) || !r.ReadPod(state.rate_multiplier) ||
+            !r.ReadPod(state.interpolation_mode) || !r.ReadPod(state.interp_state) ||
+            !state.filters.LoadRunAhead(r) || !r.ReadPod(frames_to_wait) || !r.ReadPod(waiting)) {
+            return false;
+        }
+        if (state.enabled || waiting) {
+            return r.ReadPod(current_frame);
+        }
+        current_frame = {};
+        return true;
+    }
 
 private:
     const std::size_t source_id;

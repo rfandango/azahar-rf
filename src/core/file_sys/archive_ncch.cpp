@@ -3,7 +3,9 @@
 // Refer to the LICENSE.txt file included.
 
 #include <algorithm>
+#include <cstring>
 #include <memory>
+#include <span>
 #include <utility>
 #include <vector>
 #include "bad_word_list.app.romfs.h"
@@ -48,6 +50,39 @@ struct NCCHFilePath {
     std::array<char, 8> exefs_filepath;
 };
 static_assert(sizeof(NCCHFilePath) == 0x14, "NCCHFilePath has wrong size!");
+
+std::span<const u8> GetBuiltInRomFSSpan(BuiltInRomFS asset) {
+    switch (asset) {
+    case BuiltInRomFS::MiiData:
+        return MII_DATA;
+    case BuiltInRomFS::CountryList:
+        return COUNTRY_LIST_DATA;
+    case BuiltInRomFS::SharedFont:
+        return SHARED_FONT_DATA;
+    case BuiltInRomFS::BadWordList:
+        return BAD_WORD_LIST_DATA;
+    case BuiltInRomFS::None:
+    default:
+        return {};
+    }
+}
+
+BuiltInRomFS DetectBuiltInRomFS(std::span<const u8> bytes) {
+    constexpr std::array<BuiltInRomFS, 4> kAssets = {
+        BuiltInRomFS::MiiData,
+        BuiltInRomFS::CountryList,
+        BuiltInRomFS::SharedFont,
+        BuiltInRomFS::BadWordList,
+    };
+    for (const BuiltInRomFS asset : kAssets) {
+        const auto ref = GetBuiltInRomFSSpan(asset);
+        if (bytes.size() == ref.size() &&
+            std::memcmp(bytes.data(), ref.data(), ref.size()) == 0) {
+            return asset;
+        }
+    }
+    return BuiltInRomFS::None;
+}
 
 Path MakeNCCHArchivePath(u64 tid, Service::FS::MediaType media_type) {
     NCCHArchivePath path;
@@ -172,46 +207,43 @@ ResultVal<std::unique_ptr<FileBackend>> NCCHArchive::OpenFile(const Path& path, 
         LOG_DEBUG(Service_FS, "Full Path: {}. Category: 0x{:X}. Path: 0x{:X}.", path.DebugStr(),
                   high, low);
 
-        std::vector<u8> archive_data;
+        BuiltInRomFS builtin_asset = BuiltInRomFS::None;
         if (high == shared_data_archive) {
             if (low == mii_data) {
                 LOG_WARNING(Service_FS,
                             "Mii data file missing. Loading open source replacement from memory");
-                archive_data = std::vector<u8>(std::begin(MII_DATA), std::end(MII_DATA));
+                builtin_asset = BuiltInRomFS::MiiData;
             } else if (low == region_manifest) {
                 LOG_WARNING(
                     Service_FS,
                     "Country list file missing. Loading open source replacement from memory");
-                archive_data =
-                    std::vector<u8>(std::begin(COUNTRY_LIST_DATA), std::end(COUNTRY_LIST_DATA));
+                builtin_asset = BuiltInRomFS::CountryList;
             } else if (low == shared_font) {
                 LOG_WARNING(
                     Service_FS,
                     "Shared Font file missing. Loading open source replacement from memory");
-                archive_data =
-                    std::vector<u8>(std::begin(SHARED_FONT_DATA), std::end(SHARED_FONT_DATA));
+                builtin_asset = BuiltInRomFS::SharedFont;
             } else if (low == shared_font_CHN || low == shared_font_KOR || low == shared_font_TWN) {
                 LOG_ERROR(Service_FS, "CHN/KOR/TWN shared font file missing. Loading open source "
                                       "replacement, but text will not display properly");
-                archive_data =
-                    std::vector<u8>(std::begin(SHARED_FONT_DATA), std::end(SHARED_FONT_DATA));
+                builtin_asset = BuiltInRomFS::SharedFont;
             }
         } else if (high == system_data_archive) {
             if (low == ng_word_list) {
                 LOG_WARNING(
                     Service_FS,
                     "Bad Word List file missing. Loading open source replacement from memory");
-                archive_data =
-                    std::vector<u8>(std::begin(BAD_WORD_LIST_DATA), std::end(BAD_WORD_LIST_DATA));
+                builtin_asset = BuiltInRomFS::BadWordList;
             }
         }
 
-        if (!archive_data.empty()) {
-            u64 romfs_offset = 0;
-            u64 romfs_size = archive_data.size();
+        if (builtin_asset != BuiltInRomFS::None) {
+            const auto asset_span = GetBuiltInRomFSSpan(builtin_asset);
+            const u64 romfs_offset = 0;
+            const u64 romfs_size = asset_span.size();
             auto delay_generator = std::make_unique<RomFSDelayGenerator>();
-            return std::make_unique<IVFCFileInMemory>(std::move(archive_data), romfs_offset,
-                                                      romfs_size, std::move(delay_generator));
+            return std::make_unique<IVFCFileInMemory>(builtin_asset, romfs_offset, romfs_size,
+                                                      std::move(delay_generator));
         }
         return ResultNotFound;
     }

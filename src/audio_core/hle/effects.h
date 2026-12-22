@@ -8,10 +8,12 @@
 #include <cstddef>
 #include <vector>
 #include <boost/serialization/array.hpp>
+#include <boost/serialization/binary_object.hpp>
 #include <boost/serialization/vector.hpp>
 #include "audio_core/audio_types.h"
 #include "audio_core/hle/shared_memory.h"
 #include "common/common_types.h"
+#include "core/run_ahead_archive.h"
 
 namespace AudioCore::HLE {
 
@@ -25,6 +27,44 @@ public:
 
     bool IsEnabled() const {
         return enabled;
+    }
+
+    void SaveRunAhead(Core::RunAheadWriter& w) const {
+        w.WritePod(enabled);
+        w.WritePod(delay_samples);
+        w.WritePod(g);
+        w.WritePod(a);
+        w.WritePod(b);
+        w.WritePod(last_output);
+        w.WritePod(delay_pos);
+        if (!enabled) {
+            return;
+        }
+        for (const auto& ch : delay_output) {
+            w.WriteVectorPod(ch);
+        }
+    }
+
+    bool LoadRunAhead(Core::RunAheadReader& r) {
+        const bool was_enabled = enabled;
+        if (!r.ReadPod(enabled) || !r.ReadPod(delay_samples) || !r.ReadPod(g) || !r.ReadPod(a) ||
+            !r.ReadPod(b) || !r.ReadPod(last_output) || !r.ReadPod(delay_pos)) {
+            return false;
+        }
+        if (!enabled) {
+            if (was_enabled) {
+                for (auto& ch : delay_output) {
+                    ch.clear();
+                }
+            }
+            return true;
+        }
+        for (auto& ch : delay_output) {
+            if (!r.ReadVectorPod(ch)) {
+                return false;
+            }
+        }
+        return true;
     }
 
 private:

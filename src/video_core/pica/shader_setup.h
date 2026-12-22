@@ -5,9 +5,12 @@
 #pragma once
 
 #include <optional>
+#include <type_traits>
 #include <unordered_map>
 #include <boost/container/static_vector.hpp>
+#include <boost/serialization/binary_object.hpp>
 #include "common/vector_math.h"
+#include "core/run_ahead_archive.h"
 #include "video_core/pica/packed_attribute.h"
 #include "video_core/pica_types.h"
 
@@ -34,6 +37,17 @@ struct Uniforms {
 
     static std::size_t GetIntUniformOffset(u32 index) {
         return offsetof(Uniforms, i) + index * sizeof(Common::Vec4<u8>);
+    }
+
+public:
+    void SaveRunAhead(Core::RunAheadWriter& w) const {
+        w.WritePod(f);
+        w.WritePod(b);
+        w.WritePod(i);
+    }
+
+    bool LoadRunAhead(Core::RunAheadReader& r) {
+        return r.ReadPod(f) && r.ReadPod(b) && r.ReadPod(i);
     }
 
 private:
@@ -235,6 +249,64 @@ private:
 
     // ProgramCode program_code_fixup{};
     // bool program_code_pending_fixup{true};
+
+public:
+    void SaveRunAhead(Core::RunAheadWriter& w) const {
+        uniforms.SaveRunAhead(w);
+        w.WritePod(uniform_queue);
+        const u32 code_len = std::min(biggest_program_size, MAX_PROGRAM_CODE_LENGTH);
+        const u32 swiz_len = std::min(biggest_swizzle_size, MAX_SWIZZLE_DATA_LENGTH);
+        w.WritePod(code_len);
+        w.WritePod(swiz_len);
+        if (code_len > 0) {
+            w.WriteBytes(program_code.data(), static_cast<std::size_t>(code_len) * sizeof(u32));
+        }
+        if (swiz_len > 0) {
+            w.WriteBytes(swizzle_data.data(), static_cast<std::size_t>(swiz_len) * sizeof(u32));
+        }
+        w.WritePod(program_code_hash_dirty);
+        w.WritePod(swizzle_data_hash_dirty);
+        w.WritePod(biggest_program_size);
+        w.WritePod(biggest_swizzle_size);
+        w.WritePod(program_code_hash);
+        w.WritePod(swizzle_data_hash);
+    }
+
+    bool LoadRunAhead(Core::RunAheadReader& r) {
+        const u32 prev_code_len = std::min(biggest_program_size, MAX_PROGRAM_CODE_LENGTH);
+        const u32 prev_swiz_len = std::min(biggest_swizzle_size, MAX_SWIZZLE_DATA_LENGTH);
+        if (!uniforms.LoadRunAhead(r) || !r.ReadPod(uniform_queue)) {
+            return false;
+        }
+        u32 code_len = 0;
+        u32 swiz_len = 0;
+        if (!r.ReadPod(code_len) || !r.ReadPod(swiz_len) || code_len > MAX_PROGRAM_CODE_LENGTH ||
+            swiz_len > MAX_SWIZZLE_DATA_LENGTH) {
+            return false;
+        }
+        if (code_len > 0 &&
+            !r.ReadBytes(program_code.data(), static_cast<std::size_t>(code_len) * sizeof(u32))) {
+            return false;
+        }
+        if (swiz_len > 0 &&
+            !r.ReadBytes(swizzle_data.data(), static_cast<std::size_t>(swiz_len) * sizeof(u32))) {
+            return false;
+        }
+        if (prev_code_len > code_len) {
+            std::fill(program_code.begin() + code_len, program_code.begin() + prev_code_len, 0u);
+        }
+        if (prev_swiz_len > swiz_len) {
+            std::fill(swizzle_data.begin() + swiz_len, swizzle_data.begin() + prev_swiz_len, 0u);
+        }
+        if (!r.ReadPod(program_code_hash_dirty) || !r.ReadPod(swizzle_data_hash_dirty) ||
+            !r.ReadPod(biggest_program_size) || !r.ReadPod(biggest_swizzle_size) ||
+            !r.ReadPod(program_code_hash) || !r.ReadPod(swizzle_data_hash)) {
+            return false;
+        }
+        uniforms_dirty = true;
+        uniforms_epoch++;
+        return true;
+    }
 
     friend class boost::serialization::access;
     template <class Archive>

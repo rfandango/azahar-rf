@@ -14,6 +14,7 @@ import androidx.core.net.toUri
 import androidx.documentfile.provider.DocumentFile
 import java.io.BufferedInputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -129,7 +130,9 @@ object FileUtil {
         val columns = arrayOf(
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
             DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-            DocumentsContract.Document.COLUMN_MIME_TYPE
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED
         )
         var c: Cursor? = null
         val results: MutableList<CheapDocument> = ArrayList()
@@ -144,10 +147,18 @@ object FileUtil {
             c = context.contentResolver.query(childrenUri, columns, null, null, null)
             while (c!!.moveToNext()) {
                 val documentId = c.getString(0)
-                val documentName = c.getString(1)
-                val documentMimeType = c.getString(2)
+                val documentName = c.getString(1) ?: ""
+                val documentMimeType = c.getString(2) ?: ""
+                val documentSize = if (c.isNull(3)) -1L else c.getLong(3)
+                val documentLastModified = if (c.isNull(4)) -1L else c.getLong(4)
                 val documentUri = DocumentsContract.buildDocumentUriUsingTree(uri, documentId)
-                val document = CheapDocument(documentName, documentMimeType, documentUri)
+                val document = CheapDocument(
+                    documentName,
+                    documentMimeType,
+                    documentUri,
+                    documentSize,
+                    documentLastModified
+                )
                 results.add(document)
             }
         } catch (e: Exception) {
@@ -528,6 +539,14 @@ object FileUtil {
 
     fun copyToExternalStorage(sourceFile: Uri, destinationDir: DocumentFile): DocumentFile? {
         val filename = getFilename(sourceFile)
+        if (destinationDir.uri.scheme == "file") {
+            val dirPath = destinationDir.uri.path ?: return null
+            val destFile = File(dirPath, filename)
+            FileOutputStream(destFile, false).use { os ->
+                sourceFile.inputStream().use { it.copyTo(os) }
+            }
+            return DocumentFile.fromFile(destFile)
+        }
         val destinationFile = destinationDir.createFile("application/zip", filename)!!
         destinationFile.outputStream().use { os ->
             sourceFile.inputStream().use { it.copyTo(os) }
@@ -592,20 +611,30 @@ object FileUtil {
             String(stream.readByteString(length.toInt()).toByteArray(), StandardCharsets.UTF_8)
         }
 
-    fun DocumentFile.inputStream(): InputStream =
-        CitraApplication.appContext.contentResolver.openInputStream(uri)!!
+    fun DocumentFile.inputStream(): InputStream = uri.inputStream()
 
-    fun DocumentFile.outputStream(): OutputStream =
-        CitraApplication.appContext.contentResolver.openOutputStream(uri)!!
+    fun DocumentFile.outputStream(): OutputStream = uri.outputStream()
 
     fun Uri.inputStream(): InputStream =
-        CitraApplication.appContext.contentResolver.openInputStream(this)!!
+        if (scheme == "file") {
+            FileInputStream(File(requireNotNull(path) { "Missing path in file URI: $this" }))
+        } else {
+            CitraApplication.appContext.contentResolver.openInputStream(this)!!
+        }
 
     fun Uri.outputStream(): OutputStream =
-        CitraApplication.appContext.contentResolver.openOutputStream(this)!!
+        if (scheme == "file") {
+            FileOutputStream(File(requireNotNull(path) { "Missing path in file URI: $this" }), false)
+        } else {
+            CitraApplication.appContext.contentResolver.openOutputStream(this)!!
+        }
 
     fun Uri.asDocumentFile(): DocumentFile? =
-        DocumentFile.fromSingleUri(CitraApplication.appContext, this)
+        if (scheme == "file") {
+            path?.let { DocumentFile.fromFile(File(it)) }
+        } else {
+            DocumentFile.fromSingleUri(CitraApplication.appContext, this)
+        }
 
     interface CopyDirListener {
         fun onSearchProgress(directoryName: String)

@@ -237,6 +237,11 @@ public:
     /// result brought down to the detail it names before it is written (TextureBlit::averages)
     void BlitAveraged(Surface& source, Surface& dest, const VideoCore::TextureBlit& blit);
 
+    /// Halves a scaled colour surface through the averaging pyramid down to its native 1x guest
+    /// dimensions and returns a sampleable view of the averaged image (for draws that shrink a
+    /// scaled scene into a native-scale blur target without point-sampling aliasing).
+    vk::ImageView AveragedSampleView(Surface& source, vk::Image& out_image);
+
     /// Generates mipmaps for all the available levels of the texture
     void GenerateMipmaps(Surface& surface);
 
@@ -366,6 +371,13 @@ private:
     /// by level, and the small images a picture gets its final size in, by that size (a few)
     Handle average_pyramid{instance};
     std::vector<std::pair<u64, Handle>> average_details;
+    struct AveragedSample {
+        u64 src_serial{};
+        u64 src_tick{};
+        Handle handle;
+        explicit AveragedSample(const Instance& instance) : handle{instance} {}
+    };
+    std::vector<AveragedSample> averaged_sample_images;
     /// Guest surfaces that needed storage usage, oldest first, see NoteStorageUse
     struct StorageUse {
         PAddr addr;
@@ -713,6 +725,18 @@ public:
     /// Scales up the surface to match the new resolution scale and sample-count.
     void ScaleUp(Common::ResolutionScale new_scale, u8 new_sample_count);
 
+    void MarkMsaaDirty() noexcept {
+        msaa_resolve_dirty = (sample_count > 1);
+    }
+
+    void ClearMsaaDirty() noexcept {
+        msaa_resolve_dirty = false;
+    }
+
+    bool NeedsMsaaResolve() const noexcept {
+        return sample_count > 1 && msaa_resolve_dirty;
+    }
+
     /// Returns the bpp of the internal surface format
     u32 GetInternalBytesPerPixel() const;
 
@@ -747,6 +771,8 @@ public:
     vk::UniqueImageView storage_view;
     bool is_framebuffer{};
     bool is_storage{};
+    /// True when Type::MultiSampled holds unresolved writes not yet reflected in Type::Current.
+    bool msaa_resolve_dirty{false};
     /// What the images of the surface were created with, for a second one of the same kind
     vk::ImageUsageFlags image_usage{};
     vk::ImageCreateFlags image_flags{};

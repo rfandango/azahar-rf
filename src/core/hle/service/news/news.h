@@ -92,6 +92,7 @@ static_assert(sizeof(NewsDB) == 0x2BD0, "News DB structure size is wrong");
 class Module final {
 public:
     explicit Module(Core::System& system_);
+    Module(Core::System& system_, Service::DeserializeTag);
     ~Module() = default;
 
     class Interface : public ServiceFramework<Interface> {

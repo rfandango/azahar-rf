@@ -1464,10 +1464,24 @@ bool IOFile::Close() {
 }
 
 u64 IOFile::GetSize() const {
-    if (IsOpen())
-        return FileUtil::GetSize(m_file);
-
-    return 0;
+    if (!IsOpen()) {
+        return 0;
+    }
+#if !defined(_WIN32) && !defined(HAVE_LIBRETRO_VFS)
+    // For read-only files, use fstat instead of fseek(SEEK_END) so querying size never mutates
+    // the kernel file offset (which is shared across dup()'d descriptors such as Android fd://).
+    if (openmode.find('w') == std::string::npos && openmode.find('a') == std::string::npos &&
+        openmode.find('+') == std::string::npos) {
+        const int fd = fileno(m_file);
+        if (fd >= 0) {
+            file_stat_t buf;
+            if (fstat(fd, &buf) == 0 && S_ISREG(buf.st_mode)) {
+                return static_cast<u64>(buf.st_size);
+            }
+        }
+    }
+#endif
+    return FileUtil::GetSize(m_file);
 }
 
 bool IOFile::Seek(s64 off, int origin) {
@@ -1597,12 +1611,25 @@ std::size_t IOFile::ReadAtImpl(void* data, std::size_t byte_count, std::size_t o
         m_good = false;
     }
 #else
-    const ssize_t rv = pread(fileno(m_file), data, byte_count, offset);
-    if (rv < 0) {
-        m_good = false;
-        return std::numeric_limits<std::size_t>::max();
+    std::size_t total = 0;
+    const int fd = fileno(m_file);
+    auto* dst = static_cast<u8*>(data);
+    while (total < byte_count) {
+        const ssize_t rv = pread(fd, dst + total, byte_count - total,
+                                 static_cast<off_t>(offset + total));
+        if (rv < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            m_good = false;
+            return std::numeric_limits<std::size_t>::max();
+        }
+        if (rv == 0) {
+            break;
+        }
+        total += static_cast<std::size_t>(rv);
     }
-    read = static_cast<std::size_t>(rv);
+    read = total;
 #endif
 
     return read;

@@ -15,6 +15,7 @@
 namespace VideoCore {
 
 Vote RepeatedEyeRule::OnDraw(DrawFacts& facts) {
+    just_set_copied = false;
     if (!allowed) {
         return Vote::Carry;
     }
@@ -30,6 +31,7 @@ Vote RepeatedEyeRule::OnDraw(DrawFacts& facts) {
 }
 
 void RepeatedEyeRule::EndPass(const char* why) {
+    just_set_copied = false;
     verifying = false;
     if (phase == Phase::Closed || phase == Phase::Second) {
         if (frames_alike >= FRAMES_ALIKE) {
@@ -270,6 +272,7 @@ bool RepeatedEyeRule::LeavesOut(DrawFacts& facts) {
 }
 
 Vote RepeatedEyeRule::OnTransfer(const TransferFacts& facts) {
+    just_set_copied = false;
     if (!allowed) {
         return Vote::Carry;
     }
@@ -372,6 +375,7 @@ Vote RepeatedEyeRule::OnTransfer(const TransferFacts& facts) {
             // stays a second run if no draw of it comes after this (see the class)
             if (copied_at == NO_COPY) {
                 copied_at = at;
+                just_set_copied = true;
             }
             break;
         }
@@ -421,6 +425,7 @@ Vote RepeatedEyeRule::OnTransfer(const TransferFacts& facts) {
 }
 
 Vote RepeatedEyeRule::OnFill(const FillFacts& facts) {
+    just_set_copied = false;
     if (!allowed) {
         return Vote::Carry;
     }
@@ -430,7 +435,15 @@ Vote RepeatedEyeRule::OnFill(const FillFacts& facts) {
     return Vote::Carry;
 }
 
+void RepeatedEyeRule::OnUnseen() {
+    if (just_set_copied) {
+        copied_at = NO_COPY;
+        just_set_copied = false;
+    }
+}
+
 void RepeatedEyeRule::OnFrameEnd(const FrameFacts& facts) {
+    just_set_copied = false;
     if (!completed) {
         if (frames_alike >= FRAMES_ALIKE) {
             LOG_INFO(HW_GPU,

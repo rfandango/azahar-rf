@@ -36,7 +36,7 @@
 #include "core/hw/aes/key.h"
 #include "core/loader/loader.h"
 
-SERVICE_CONSTRUCT_IMPL(Service::APT::Module)
+SERVICE_CONSTRUCT_DESERIALIZE_IMPL(Service::APT::Module)
 
 namespace Service::APT {
 
@@ -1581,10 +1581,18 @@ Module::Module(Core::System& system) : system(system) {
                           .Unwrap();
 }
 
+Module::Module(Core::System& system, Service::DeserializeTag) : system(system) {}
+
 Module::~Module() {}
 
 std::shared_ptr<AppletManager> Module::GetAppletManager() const {
     return applet_manager;
+}
+
+void Module::MoveInputDevicesFrom(Module& other) {
+    if (applet_manager && other.applet_manager) {
+        applet_manager->MoveInputDevicesFrom(*other.applet_manager);
+    }
 }
 
 std::vector<u8> Module::GetWirelessRebootInfoBuffer() const {

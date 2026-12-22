@@ -58,7 +58,9 @@ class FS_USER final : public ServiceFramework<FS_USER, ClientSlot> {
 public:
     explicit FS_USER(Core::System& system);
     ~FS_USER() {
-        fs_async_worker.WaitForRequests();
+        if (fs_async_worker) {
+            fs_async_worker->WaitForRequests();
+        }
     }
 
     // On real HW this is part of FSReg (FSReg:Register). But since that module is only used by
@@ -103,6 +105,22 @@ public:
     static ResultVal<u16> GetSpecialContentIndexFromGameCard(u64 title_id, SpecialContentType type);
     static ResultVal<u16> GetSpecialContentIndexFromTMD(MediaType media_type, u64 title_id,
                                                         SpecialContentType type);
+
+    /// Transfers the async FS worker thread from a previous FS_USER instance so Run-Ahead
+    /// rollbacks do not destroy and respawn the OS worker thread.
+    void MoveAsyncWorkerFrom(FS_USER& other) {
+        if (other.fs_async_worker) {
+            other.fs_async_worker->WaitForRequests();
+            fs_async_worker = std::move(other.fs_async_worker);
+        }
+    }
+
+    bool NeedsRunAheadHostTransfer() const override {
+        return true;
+    }
+    void TransferHostStateFrom(Kernel::SessionRequestHandler& prev) override {
+        MoveAsyncWorkerFrom(static_cast<FS_USER&>(prev));
+    }
 
 private:
     void Initialize(Kernel::HLERequestContext& ctx);
@@ -774,7 +792,14 @@ private:
 
     std::shared_ptr<FileSys::SecureValueBackend> secure_value_backend;
 
-    Common::ThreadWorker fs_async_worker{1, "FSUSER_Worker"};
+    Common::ThreadWorker& GetAsyncWorker() {
+        if (!fs_async_worker) {
+            fs_async_worker = std::make_unique<Common::ThreadWorker>(1, "FSUSER_Worker");
+        }
+        return *fs_async_worker;
+    }
+
+    std::unique_ptr<Common::ThreadWorker> fs_async_worker;
 
     template <class Archive>
     void serialize(Archive& ar, const unsigned int);

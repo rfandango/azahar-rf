@@ -15,8 +15,18 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <fmt/format.h>
 #include <nihstro/inline_assembly.h>
+#include "video_core/pica/regs_internal.h"
 #include "video_core/pica/shader_setup.h"
 #include "video_core/pica/shader_unit.h"
+#include "video_core/shader/generator/glsl_fs_shader_gen.h"
+#include "video_core/shader/generator/glsl_shader_gen.h"
+#include "video_core/shader/generator/pica_fs_config.h"
+#include "video_core/shader/generator/profile.h"
+#include "video_core/shader/generator/shader_gen.h"
+#ifdef ENABLE_VULKAN
+#include "video_core/shader/generator/spv_fs_shader_gen.h"
+#include "video_core/shader/generator/spv_vs_shader_gen.h"
+#endif
 #include "video_core/shader/shader_interpreter.h"
 #if CITRA_ARCH(x86_64)
 #include "video_core/shader/shader_jit_x64_compiler.h"
@@ -842,6 +852,99 @@ SHADER_TEST_CASE("Source Swizzle", "[video_core][shader]") {
             Common::Vec4f(iota_vec.w, iota_vec.z, iota_vec.x, iota_vec.y));
     REQUIRE(shader("yyyy")->Run({iota_vec}) ==
             Common::Vec4f(iota_vec.y, iota_vec.y, iota_vec.y, iota_vec.y));
+}
+
+TEST_CASE("Tangent Basis Shader Generation", "[video_core][shader]") {
+    using namespace Pica::Shader;
+    using namespace Pica::Shader::Generator;
+
+    // 1. Trivial vertex shader SPIR-V & GLSL with and without tangent basis
+#ifdef ENABLE_VULKAN
+    const auto spv_trivial_quat = SPIRV::GenerateTrivialVertexShader(true, false, false);
+    const auto spv_trivial_basis = SPIRV::GenerateTrivialVertexShader(true, false, true);
+    const auto spv_trivial_wide_basis = SPIRV::GenerateTrivialVertexShader(true, true, true);
+    REQUIRE(spv_trivial_quat.size() > 5);
+    REQUIRE(spv_trivial_quat[0] == 0x07230203u);
+    REQUIRE(spv_trivial_basis.size() > 5);
+    REQUIRE(spv_trivial_basis[0] == 0x07230203u);
+    REQUIRE(spv_trivial_wide_basis.size() > 5);
+    REQUIRE(spv_trivial_wide_basis[0] == 0x07230203u);
+    REQUIRE(spv_trivial_basis != spv_trivial_quat);
+#endif
+
+    const std::string glsl_trivial_basis =
+        GLSL::GenerateTrivialVertexShader(true, true, false, true);
+    REQUIRE(glsl_trivial_basis.find("EmitTangentBasis") != std::string::npos);
+    REQUIRE(glsl_trivial_basis.find("out vec3 basis_normal") != std::string::npos);
+    REQUIRE(glsl_trivial_basis.find("out vec3 basis_tangent") != std::string::npos);
+
+    const std::string glsl_trivial_quat =
+        GLSL::GenerateTrivialVertexShader(true, true, false, false);
+    REQUIRE(glsl_trivial_quat.find("out vec4 normquat") != std::string::npos);
+    REQUIRE(glsl_trivial_quat.find("basis_tangent") == std::string::npos);
+
+    // 2. Programmable vertex shader SPIR-V & GLSL with tangent basis
+    auto setup = CompileShaderSetup({
+        {OpCode::Id::MOV, DestRegister::MakeOutput(0), "xyzw", SourceRegister::MakeInput(0),
+         "xyzw", SourceRegister{}, ""},
+        {OpCode::Id::END},
+    });
+    Pica::RegsInternal regs{};
+    regs.vs.main_offset.Assign(0);
+    regs.rasterizer.vs_output_total.Assign(1);
+    PicaVSConfig vs_config{regs, *setup};
+    ExtraVSConfig extra{};
+    extra.use_clip_planes = 1;
+    extra.use_geometry_shader = 0;
+    extra.separable_shader = 1;
+    extra.use_tangent_basis = 1;
+    extra.load_flags.fill(AttribLoadFlags::Float);
+
+#ifdef ENABLE_VULKAN
+    const auto spv_vs_basis = SPIRV::GenerateVertexShader(*setup, vs_config, extra);
+    REQUIRE(spv_vs_basis.size() > 5);
+    REQUIRE(spv_vs_basis[0] == 0x07230203u);
+#endif
+    const std::string glsl_vs_basis = GLSL::GenerateVertexShader(*setup, vs_config, extra);
+    REQUIRE(glsl_vs_basis.find("EmitTangentBasis(GetVertexQuaternion())") != std::string::npos);
+
+    // 3. Fragment shader SPIR-V & GLSL across Off / NormalMap / TangentMap bump modes
+    Profile basis_profile{};
+    basis_profile.has_separable_shaders = 1;
+    basis_profile.has_geometry_shader = 0;
+    basis_profile.has_fragment_shader_barycentric = 0;
+    basis_profile.is_vulkan = 1;
+
+    Profile gs_profile = basis_profile;
+    gs_profile.has_geometry_shader = 1;
+
+    UserConfig user{};
+    for (const auto mode : {Pica::LightingRegs::LightingBumpMode::None,
+                            Pica::LightingRegs::LightingBumpMode::NormalMap,
+                            Pica::LightingRegs::LightingBumpMode::TangentMap}) {
+        regs.lighting.disable.Assign(0);
+        regs.lighting.max_light_index.Assign(0);
+        regs.lighting.config0.bump_mode.Assign(mode);
+        regs.lighting.config0.bump_selector.Assign(0);
+        FSConfig fs_config{regs};
+
+#ifdef ENABLE_VULKAN
+        const auto spv_fs = SPIRV::GenerateFragmentShader(fs_config, basis_profile, true);
+        REQUIRE(spv_fs.size() > 5);
+        REQUIRE(spv_fs[0] == 0x07230203u);
+#endif
+
+        const std::string glsl_fs = GLSL::GenerateFragmentShader(fs_config, user, basis_profile);
+        REQUIRE(glsl_fs.find("in vec3 basis_normal") != std::string::npos);
+        REQUIRE(glsl_fs.find("in vec3 basis_tangent") != std::string::npos);
+        if (mode != Pica::LightingRegs::LightingBumpMode::None) {
+            REQUIRE(glsl_fs.find("base_bitangent") != std::string::npos);
+        }
+
+        const std::string glsl_fs_gs = GLSL::GenerateFragmentShader(fs_config, user, gs_profile);
+        REQUIRE(glsl_fs_gs.find("in vec4 normquat") != std::string::npos);
+        REQUIRE(glsl_fs_gs.find("basis_tangent") == std::string::npos);
+    }
 }
 
 #endif // CITRA_ARCH(x86_64) || CITRA_ARCH(arm64)

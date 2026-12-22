@@ -88,6 +88,16 @@ void FramePacer::Reset() {
     ResetLocked();
 }
 
+void FramePacer::SetLowLatency(bool enabled) {
+    std::scoped_lock lock{mutex};
+    if (low_latency_enabled == enabled) {
+        return;
+    }
+    low_latency_enabled = enabled;
+    low_latency_policy.Reset();
+    ResetLocked();
+}
+
 void FramePacer::ResetLocked() {
     has_reference = false;
     locked = false;
@@ -95,6 +105,7 @@ void FramePacer::ResetLocked() {
     late_rate = 0;
     overloaded = false;
     speed_scale.store(1.0, std::memory_order_relaxed);
+    pacing_active.store(false, std::memory_order_relaxed);
 }
 
 s64 FramePacer::BoundaryAtOrAfter(s64 time) const {
@@ -265,10 +276,12 @@ void FramePacer::NoteDisplayed(u32 present_id, u64 display_time_ns, s64 margin_n
         const Nanos lowest_minimum = nominal_period * 3 / 4 + 4 * MS;
         // What it had left once it was through the GPU
         const Nanos slack = image.lead - image.work;
+        const bool missed_refresh = !overloaded && late && !held_up &&
+                                    slack < minimum_lead + half_period &&
+                                    (margin_ns == NO_MARGIN || margin_ns < 0);
         if (overloaded) {
             // Nothing to learn from while images are not given times
-        } else if (late && !held_up && slack < minimum_lead + half_period &&
-                   (margin_ns == NO_MARGIN || margin_ns < 0)) {
+        } else if (missed_refresh) {
             // (where the display says the image was ready in time, its lateness is not for
             // want of lead)
             misses++;
@@ -297,6 +310,15 @@ void FramePacer::NoteDisplayed(u32 present_id, u64 display_time_ns, s64 margin_n
             }
             recent_ready[margin_reports % recent_ready.size()] = static_cast<Nanos>(margin_ns);
             margin_reports++;
+
+            // Feed joint GPU+compositor total need (excluding artificial image-acquire wait) to
+            // LowLatencyPacingPolicy so it tracks steady-state p90 instead of dual peak-hold.
+            const HandedOver& ho = handed_over_at[present_id % handed_over_at.size()];
+            const Nanos waited = ho.present_id == present_id ? ho.waited : 0;
+            const Nanos total_need = (time - handed_over) - waited - static_cast<Nanos>(margin_ns);
+            low_latency_policy.NoteDisplayed(total_need, true, missed_refresh);
+        } else if (!overloaded) {
+            low_latency_policy.NoteDisplayed(0, false, missed_refresh);
         }
         previous_scheduled_display = time;
         image.present_id = 0;
@@ -345,10 +367,24 @@ u64 FramePacer::Schedule(u32 present_id, u64 vblank, Clock::time_point now) {
     // none free for the next frame and the GPU waits for the one it draws into, all of which
     // looks like images that need still more lead. One that needs more than this is late, and
     // images that keep being late are shown as they come.
-    const Nanos wanted_lead =
+    Nanos wanted_lead =
         std::min(minimum_lead + work_allowance + (by_reports ? READY_TARGET : margin),
                  static_cast<Nanos>(MOST_LEAD * step));
-    const Nanos needed_lead = wanted_lead - (by_reports ? READY_TARGET + SLIP_SLACK : margin);
+    Nanos needed_lead = wanted_lead - (by_reports ? READY_TARGET + SLIP_SLACK : margin);
+    Nanos most_queued_ahead = static_cast<Nanos>(MOST_QUEUED_AHEAD * step);
+    double max_correction = MAX_CORRECTION;
+    double max_catch_up = MAX_CATCH_UP;
+    double correction_gain = CORRECTION_GAIN;
+    if (low_latency_enabled) {
+        const auto ll = low_latency_policy.ComputeTargets(period, step, by_reports, minimum_lead,
+                                                          work_allowance);
+        wanted_lead = ll.wanted_lead_ns;
+        needed_lead = ll.needed_lead_ns;
+        most_queued_ahead = ll.most_queued_ahead_ns;
+        max_correction = ll.max_correction;
+        max_catch_up = ll.max_catch_up;
+        correction_gain = ll.correction_gain;
+    }
     bool came_late = false;
 
     bool restart =
@@ -362,9 +398,8 @@ u64 FramePacer::Schedule(u32 present_id, u64 vblank, Clock::time_point now) {
         // Far too early: the emulation ran ahead, as after a change of speed. Or more is queued
         // ahead than a burst leaves, by what the display reports (see below): either way the
         // slots start anew from what an image needs.
-        const bool queued_far_ahead =
-            !overloaded && lead_samples >= recent_needs.size() &&
-            LowestRecentLead() - wanted_lead > static_cast<Nanos>(MOST_QUEUED_AHEAD * step);
+        const bool queued_far_ahead = !overloaded && lead_samples >= recent_needs.size() &&
+                                      LowestRecentLead() - wanted_lead > most_queued_ahead;
         restart =
             queued_far_ahead || target - handed_over > needed_lead + static_cast<Nanos>(4 * period);
     }
@@ -385,6 +420,9 @@ u64 FramePacer::Schedule(u32 present_id, u64 vblank, Clock::time_point now) {
             came_late = true;
             if (!overloaded) {
                 margin = std::min(margin + margin_floor / 2, margin_ceiling);
+                if (low_latency_enabled) {
+                    low_latency_policy.NoteSlip();
+                }
             }
             missed_slot = target;
             target = handed_over + needed_lead;
@@ -499,14 +537,16 @@ u64 FramePacer::Schedule(u32 present_id, u64 vblank, Clock::time_point now) {
         const double error = static_cast<double>(LowestRecentLead() - wanted_lead);
         // (more of it while the lead is far off, as after a load: that is images queued ahead,
         // which only a slower emulation works off)
-        const double limit = std::abs(error) > period ? MAX_CATCH_UP : MAX_CORRECTION;
+        const double catch_up_threshold = low_latency_enabled ? period * 0.5 : period;
+        const double limit = std::abs(error) > catch_up_threshold ? max_catch_up : max_correction;
         const double correction =
-            overloaded ? 0.0 : std::clamp(-error * CORRECTION_GAIN, -limit, limit);
+            overloaded ? 0.0 : std::clamp(-error * correction_gain, -limit, limit);
         speed_scale.store(image_period / locked_step * (1.0 + correction),
                           std::memory_order_relaxed);
     } else {
         speed_scale.store(1.0, std::memory_order_relaxed);
     }
+    pacing_active.store(has_reference && !overloaded, std::memory_order_relaxed);
 
     if (experiments & Common::TraceMarkers::NoPresentTimes) {
         return 0;
@@ -527,9 +567,14 @@ FramePacer::Status FramePacer::GetStatus() const {
     const double images = image_period > 0 ? image_period : VBLANK_PERIOD;
     const double step =
         locked && period > 0 ? std::max(1.0, std::round(images / period)) * period : images;
-    const Nanos wanted_lead =
+    Nanos wanted_lead =
         std::min(minimum_lead + work_allowance + (by_reports ? READY_TARGET : margin),
                  static_cast<Nanos>(MOST_LEAD * step));
+    if (low_latency_enabled) {
+        wanted_lead =
+            low_latency_policy.ComputeTargets(period, step, by_reports, minimum_lead, work_allowance)
+                .wanted_lead_ns;
+    }
     return Status{
         .active = has_reference,
         .locked = locked,

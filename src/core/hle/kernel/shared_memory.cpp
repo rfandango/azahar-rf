@@ -21,6 +21,9 @@ namespace Kernel {
 SharedMemory::SharedMemory(KernelSystem& kernel) : Object(kernel), kernel(kernel) {}
 
 SharedMemory::~SharedMemory() {
+    if (kernel.memory.IsRunAheadCheckpointMode()) {
+        return;
+    }
     for (const auto& interval : holding_memory) {
         memory_region->Free(interval.lower(), interval.upper() - interval.lower());
     }
@@ -58,8 +61,11 @@ ResultVal<std::shared_ptr<SharedMemory>> KernelSystem::CreateSharedMemory(
 
         ASSERT_MSG(offset, "Not enough space in region to allocate shared memory!");
 
-        memory.InvalidatePhysicalRegion(Memory::FCRAM_PADDR + *offset, size);
-        std::fill(memory.GetFCRAMPointer(*offset), memory.GetFCRAMPointer(*offset + size), 0);
+        if (!memory.IsRunAheadCheckpointMode()) {
+            memory.InvalidatePhysicalRegion(Memory::FCRAM_PADDR + *offset, size);
+            memory.RecordRunAheadWritePtr(memory.GetFCRAMPointer(*offset), size);
+            std::fill(memory.GetFCRAMPointer(*offset), memory.GetFCRAMPointer(*offset + size), 0);
+        }
         shared_memory->backing_blocks = {{memory.GetFCRAMRef(*offset), size}};
         shared_memory->holding_memory += MemoryRegionInfo::Interval(*offset, *offset + size);
         shared_memory->linear_heap_phys_offset = *offset;
@@ -104,10 +110,13 @@ std::shared_ptr<SharedMemory> KernelSystem::CreateSharedMemoryForApplet(
     for (const auto& interval : backing_blocks) {
         shared_memory->backing_blocks.emplace_back(memory.GetFCRAMRef(interval.lower()),
                                                    interval.upper() - interval.lower());
-        memory.InvalidatePhysicalRegion(Memory::FCRAM_PADDR + interval.lower(),
-                                        interval.upper() - interval.lower());
-        std::fill(memory.GetFCRAMPointer(interval.lower()),
-                  memory.GetFCRAMPointer(interval.upper()), 0);
+        if (!memory.IsRunAheadCheckpointMode()) {
+            const u32 span = interval.upper() - interval.lower();
+            memory.InvalidatePhysicalRegion(Memory::FCRAM_PADDR + interval.lower(), span);
+            memory.RecordRunAheadWritePtr(memory.GetFCRAMPointer(interval.lower()), span);
+            std::fill(memory.GetFCRAMPointer(interval.lower()),
+                      memory.GetFCRAMPointer(interval.upper()), 0);
+        }
     }
     shared_memory->base_address = Memory::HEAP_VADDR + offset;
 

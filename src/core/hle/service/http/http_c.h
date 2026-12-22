@@ -171,10 +171,13 @@ private:
         std::string replacement;
     };
 
-    std::vector<Rule> rules;
+    mutable std::vector<Rule> rules;
+    mutable bool rules_loaded = false;
+
+    void EnsureLoaded() const;
 
 public:
-    URLReplacer();
+    URLReplacer() = default;
 
     bool HasRule(const std::string& pattern);
     bool AddRule(const std::string& pattern, const std::string& replacement);

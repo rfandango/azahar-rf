@@ -23,7 +23,7 @@
 #include "core/hle/service/news/news_u.h"
 #include "core/hle/service/service.h"
 
-SERVICE_CONSTRUCT_IMPL(Service::NEWS::Module)
+SERVICE_CONSTRUCT_DESERIALIZE_IMPL(Service::NEWS::Module)
 
 namespace Service::NEWS {
 
@@ -756,6 +756,8 @@ Module::Module(Core::System& system_) : system(system_) {
 
     LoadNewsDBSavedata();
 }
+
+Module::Module(Core::System& system_, Service::DeserializeTag) : system(system_) {}
 
 void InstallInterfaces(Core::System& system) {
     auto& service_manager = system.ServiceManager();

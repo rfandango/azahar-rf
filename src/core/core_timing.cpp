@@ -11,6 +11,7 @@
 #include "common/settings.h"
 #include "common/trace_markers.h"
 #include "core/core_timing.h"
+#include "core/run_ahead_archive.h"
 
 namespace Core {
 
@@ -27,24 +28,92 @@ Timing::Timing(std::size_t num_cores, u32 cpu_clock_percentage, s64 override_bas
     Reset(num_cores, cpu_clock_percentage, override_base_ticks);
 }
 
-void Timing::Reset(std::size_t num_cores, u32 cpu_clock_percentage, s64 override_base_ticks) {
+void Timing::Reset(std::size_t num_cores, u32 cpu_clock_percentage, s64 override_base_ticks,
+                   bool keep_event_types) {
     // Generate non-zero base tick count to simulate time the system ran before launching the game.
     // This accounts for games that rely on the system tick to seed randomness.
     const auto base_ticks = override_base_ticks >= 0 ? override_base_ticks : GenerateBaseTicks();
 
-    event_types.clear();
+    if (!keep_event_types) {
+        event_types.clear();
+    }
     event_queue_locked = false;
     processor_clock_multiplier = 1;
     processor_clock_granted = 1.0;
     processor_clock_logged = 1.0;
     clock_governor.Reset();
 
-    timers.resize(num_cores);
-    for (std::size_t i = 0; i < num_cores; ++i) {
-        timers[i] = std::make_shared<Timer>(base_ticks);
+    if (keep_event_types && timers.size() == num_cores) {
+        for (auto& timer : timers) {
+            if (!timer) {
+                timer = std::make_shared<Timer>(base_ticks);
+                continue;
+            }
+            Event discarded{};
+            while (timer->ts_queue.Pop(discarded)) {
+            }
+            timer->event_queue.clear();
+            timer->event_fifo_id = 0;
+            timer->is_timer_sane = true;
+            timer->slice_length = MAX_SLICE_LENGTH;
+            timer->downcount = MAX_SLICE_LENGTH;
+            timer->executed_ticks = base_ticks;
+            timer->idled_cycles = 0;
+            timer->tick_remainder = 0.0;
+        }
+    } else {
+        timers.resize(num_cores);
+        for (std::size_t i = 0; i < num_cores; ++i) {
+            timers[i] = std::make_shared<Timer>(base_ticks);
+        }
     }
     UpdateClockSpeed(cpu_clock_percentage);
     current_timer = timers[0].get();
+}
+
+void Timing::SaveRunAheadState(RunAheadWriter& w) {
+    static_assert(std::is_trivially_copyable_v<Event>);
+    const u32 num_timers = static_cast<u32>(timers.size());
+    u32 current_idx = 0;
+    for (u32 i = 0; i < num_timers; ++i) {
+        if (timers[i].get() == current_timer) {
+            current_idx = i;
+            break;
+        }
+    }
+    w.WritePod(num_timers);
+    w.WritePod(current_idx);
+    for (auto& timer : timers) {
+        timer->MoveEvents();
+        w.WritePod(timer->event_fifo_id);
+        w.WritePod(timer->slice_length);
+        w.WritePod(timer->downcount);
+        w.WritePod(timer->executed_ticks);
+        w.WritePod(timer->idled_cycles);
+        w.WriteVectorPod(timer->event_queue);
+    }
+}
+
+bool Timing::LoadRunAheadState(RunAheadReader& r) {
+    u32 num_timers = 0;
+    u32 current_idx = 0;
+    if (!r.ReadPod(num_timers) || !r.ReadPod(current_idx) || num_timers != timers.size() ||
+        current_idx >= num_timers) {
+        return false;
+    }
+    for (auto& timer : timers) {
+        Event discarded{};
+        while (timer->ts_queue.Pop(discarded)) {
+        }
+        if (!r.ReadPod(timer->event_fifo_id) || !r.ReadPod(timer->slice_length) ||
+            !r.ReadPod(timer->downcount) || !r.ReadPod(timer->executed_ticks) ||
+            !r.ReadPod(timer->idled_cycles) || !r.ReadVectorPod(timer->event_queue)) {
+            return false;
+        }
+    }
+    current_timer = timers[current_idx].get();
+    event_queue_locked = true;
+    return true;
 }
 
 s64 Timing::GenerateBaseTicks() {
@@ -283,7 +352,7 @@ s64 Timing::Timer::GetNextEventTime() const {
     return event_queue.empty() ? -1 : event_queue.front().time;
 }
 
-void Timing::Timer::Advance() {
+bool Timing::Timer::AdvanceFast() {
     MoveEvents();
 
     s64 cycles_executed = slice_length - downcount;
@@ -292,6 +361,15 @@ void Timing::Timer::Advance() {
     slice_length = 0;
     downcount = 0;
 
+    if (!event_queue.empty() && event_queue.front().time <= executed_ticks) {
+        return true;
+    }
+
+    is_timer_sane = false;
+    return false;
+}
+
+void Timing::Timer::FireDueEvents() {
     is_timer_sane = true;
 
     while (!event_queue.empty() && event_queue.front().time <= executed_ticks) {
@@ -306,6 +384,12 @@ void Timing::Timer::Advance() {
     }
 
     is_timer_sane = false;
+}
+
+void Timing::Timer::Advance() {
+    if (AdvanceFast()) {
+        FireDueEvents();
+    }
 }
 
 void Timing::Timer::SetNextSlice(s64 max_slice_length) {

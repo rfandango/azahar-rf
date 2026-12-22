@@ -6,6 +6,7 @@
 #include <boost/serialization/string.hpp>
 #include "common/archives.h"
 #include "common/assert.h"
+#include "core/core.h"
 #include "core/global.h"
 #include "core/hle/kernel/client_port.h"
 #include "core/hle/kernel/client_session.h"
@@ -27,6 +28,12 @@ Result ClientPort::Connect(std::shared_ptr<ClientSession>* out_client_session) {
     // AcceptSession before returning from this call.
 
     R_UNLESS(active_sessions < max_sessions, ResultMaxConnectionsReached);
+    if (active_sessions == 0 && Core::System::GetInstance().IsRunAheadSpeculating()) {
+        // Opening a first session on an idle service that may have been preserved outside
+        // the Run-Ahead checkpoint: abort this speculative frame so the next checkpoint
+        // automatically includes this service family.
+        Core::System::GetInstance().NoteRunAheadSpeculationAbort();
+    }
     active_sessions++;
 
     // Create a new session pair, let the created sessions inherit the parent port's HLE handler.

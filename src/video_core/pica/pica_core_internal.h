@@ -496,22 +496,16 @@ public:
             Cover();
             return covers;
         }
-        // A mesh: looked at only where it would reset the depth buffer (a backdrop drawn
-        // with the depth test at always), which is what makes it worth shading hundreds
-        // of vertices here
-        if (!large_known) {
-            large_covers = !immediate && May().depth_values &&
-                           pica.LargeMeshCoversPixels(is_indexed, StateHash(false));
-            large_known = true;
-        }
+        LargeCover();
         return large_covers;
     }
     bool CoversViewportExactly() override {
-        if (IsLarge()) {
-            return false;
+        if (!IsLarge()) {
+            Cover();
+            return covers && exactly;
         }
-        Cover();
-        return covers && exactly;
+        LargeCover();
+        return large_covers && large_exact;
     }
     bool CoverTestIsCostly() const override {
         return !immediate && IsLarge();
@@ -586,6 +580,13 @@ private:
             cover_known = true;
         }
     }
+    void LargeCover() {
+        if (!large_known) {
+            large_covers = !immediate && (May().color || May().depth_values) &&
+                           pica.LargeMeshCoversPixels(is_indexed, StateHash(false), &large_exact);
+            large_known = true;
+        }
+    }
 
     PicaCore& pica;
     bool is_indexed;
@@ -596,6 +597,7 @@ private:
     bool exactly{};
     bool large_known{};
     bool large_covers{};
+    bool large_exact{};
     bool output_known{};
     bool output_ok{};
     u64 output_hash{};

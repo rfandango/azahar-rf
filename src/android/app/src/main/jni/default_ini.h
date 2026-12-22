@@ -195,6 +195,15 @@ static const char* android_config_default_file_content = (BOOST_HANA_STRING(R"(
 # 0 (default): Off, 1: On
 )") DECLARE_KEY(use_limit_frames_ahead_of_gpu) BOOST_HANA_STRING(R"(
 
+# Controls how display pacing balances input latency against hitch tolerance.
+# 0 (default): Standard, 1: Low-latency (Auto Frame Delay),
+# 2: Ultra-low-latency (Direct front-buffer scanout on 60 Hz / >=120 Hz Android 13+; auto-fallback)
+)") DECLARE_KEY(latency_mode) BOOST_HANA_STRING(R"(
+
+# Run-Ahead input latency reduction (lazy rollback + dirty-page RAM undo log)
+# 0 (default): Off, 1: 1 Frame (Experimental)
+)") DECLARE_KEY(run_ahead_frames) BOOST_HANA_STRING(R"(
+
 # Skips display of duplicated frames in 30 fps games
 # 0: Off, 1 (default): On
 )") DECLARE_KEY(use_skip_duplicate_frames) BOOST_HANA_STRING(R"(

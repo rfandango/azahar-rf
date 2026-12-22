@@ -8,6 +8,11 @@
 #include <boost/serialization/export.hpp>
 #include "video_core/pica/shader_unit.h"
 
+namespace Core {
+class RunAheadReader;
+class RunAheadWriter;
+}
+
 namespace Pica {
 
 struct RegsInternal;
@@ -46,6 +51,9 @@ public:
 
     /// Whether no vertices wait for the geometry shader (none is in use, or its input is empty)
     bool IsEmpty() const;
+
+    void SaveRunAhead(Core::RunAheadWriter& w) const;
+    bool LoadRunAhead(Core::RunAheadReader& r);
 
 private:
     VertexHandler vertex_handler;

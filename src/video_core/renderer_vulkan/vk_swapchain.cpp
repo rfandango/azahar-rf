@@ -54,6 +54,16 @@ bool Swapchain::IsOutputOutdated() const {
     return output_percent != percent;
 }
 
+bool Swapchain::IsPresentModeOutdated() const {
+    return (speed_decides_mode &&
+            WantsUnpacedPresent(Settings::GetFrameLimit()) != applied_unpaced) ||
+           Settings::IsLowLatencyPacingEnabled() != applied_low_latency;
+}
+
+bool Swapchain::WantsUnpacedPresent(double frame_limit) {
+    return frame_limit > 100 || frame_limit == 0; // 0 = unthrottled
+}
+
 void Swapchain::SetNativeScale(float scale) {
     const u32 value = scale > 0.f ? std::clamp(static_cast<u32>(scale * 4096.f + 0.5f), 1u, 4096u)
                                   : 0u;
@@ -81,6 +91,8 @@ void Swapchain::Create(u32 width_, u32 height_, vk::SurfaceKHR surface_, bool lo
     needs_recreation = false;
 
     Destroy();
+    // The new swapchain may have fewer images than the last one
+    frame_index = 0;
 
     SetPresentMode();
     if (needs_recreation) {
@@ -287,6 +299,7 @@ void Swapchain::FindPresentFormat() {
 }
 
 void Swapchain::SetPresentMode() {
+    speed_decides_mode = false;
     std::vector<vk::PresentModeKHR> modes;
     try {
         modes = instance.GetPhysicalDevice().getSurfacePresentModesKHR(surface);
@@ -321,12 +334,16 @@ void Swapchain::SetPresentMode() {
         return;
     }
 
-    const auto frame_limit = Settings::GetFrameLimit();
+    // The speed limit picks the mode from here on: the swapchain is to be made anew when it
+    // changes across 100% (turbo on or off), see IsPresentModeOutdated. (A swapchain made at
+    // the normal speed shows an image at each refresh at most, which holds turbo to the
+    // display's rate, 200% on a 120 Hz display, whatever its limit.)
+    applied_unpaced = WantsUnpacedPresent(Settings::GetFrameLimit());
+    speed_decides_mode = !low_refresh_rate;
 
     // If vsync is enabled attempt to use mailbox mode in case the user wants to speedup/slowdown
     // the game. If mailbox is not available use immediate and warn about it.
-    if (use_vsync &&
-        (frame_limit > 100 || frame_limit == 0 || low_refresh_rate)) { // 0 = unthrottled
+    if (use_vsync && (applied_unpaced || low_refresh_rate)) {
         present_mode = has_mailbox ? vk::PresentModeKHR::eMailbox : vk::PresentModeKHR::eImmediate;
         if (!has_mailbox) {
             LOG_WARNING(
@@ -357,7 +374,8 @@ void Swapchain::SetSurfaceProperties() {
 
     // Select number of images in swap chain, we prefer one buffer in the background to work on
     image_count = capabilities.minImageCount + 1;
-    if (IsFifo() && instance.IsDisplayTimingSupported()) {
+    applied_low_latency = Settings::IsLowLatencyPacingEnabled();
+    if (IsFifo() && instance.IsDisplayTimingSupported() && !applied_low_latency) {
         // Images are queued ahead of the refresh they are meant for: room for one more
         image_count++;
     }

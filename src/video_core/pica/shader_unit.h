@@ -8,7 +8,9 @@
 #include <functional>
 #include <span>
 #include <boost/serialization/base_object.hpp>
+#include <boost/serialization/binary_object.hpp>
 
+#include "core/run_ahead_archive.h"
 #include "video_core/pica/output_vertex.h"
 
 namespace Pica {
@@ -74,6 +76,21 @@ public:
 
     GeometryEmitter* emitter_ptr;
 
+    void SaveRunAhead(Core::RunAheadWriter& w) const {
+        w.WritePod(input);
+        w.WritePod(temporary);
+        w.WritePod(output);
+        w.WritePod(output_bank);
+        w.WriteBytes(conditional_code, sizeof(conditional_code));
+        w.WriteBytes(address_registers, sizeof(address_registers));
+    }
+
+    bool LoadRunAhead(Core::RunAheadReader& r) {
+        return r.ReadPod(input) && r.ReadPod(temporary) && r.ReadPod(output) &&
+               r.ReadPod(output_bank) && r.ReadBytes(conditional_code, sizeof(conditional_code)) &&
+               r.ReadBytes(address_registers, sizeof(address_registers));
+    }
+
 private:
     friend class boost::serialization::access;
     template <class Archive>
@@ -111,6 +128,16 @@ public:
     std::array<AttributeBuffer, 3> buffer;
     Handlers* handlers;
 
+    void SaveRunAhead(Core::RunAheadWriter& w) const {
+        w.WritePod(buffer);
+        w.WritePod(emit_state.raw);
+        w.WritePod(output_mask);
+    }
+
+    bool LoadRunAhead(Core::RunAheadReader& r) {
+        return r.ReadPod(buffer) && r.ReadPod(emit_state.raw) && r.ReadPod(output_mask);
+    }
+
 private:
     friend class boost::serialization::access;
     template <class Archive>
@@ -134,6 +161,15 @@ struct GeometryShaderUnit : public ShaderUnit {
     void ConfigOutput(const ShaderRegs& config);
 
     GeometryEmitter emitter;
+
+    void SaveRunAhead(Core::RunAheadWriter& w) const {
+        ShaderUnit::SaveRunAhead(w);
+        emitter.SaveRunAhead(w);
+    }
+
+    bool LoadRunAhead(Core::RunAheadReader& r) {
+        return ShaderUnit::LoadRunAhead(r) && emitter.LoadRunAhead(r);
+    }
 
 private:
     friend class boost::serialization::access;

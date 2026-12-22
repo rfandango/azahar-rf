@@ -19,6 +19,7 @@
 #include "core/memory.h"
 #include "video_core/frame_state_dump.h"
 #include "video_core/pica/pica_core.h"
+#include "video_core/pica/texture_usage_policy.h"
 #include "video_core/renderer_vulkan/pica_to_vk.h"
 #include "video_core/renderer_vulkan/renderer_vulkan.h"
 #include "video_core/renderer_vulkan/vk_clear_substitution.h"
@@ -44,8 +45,6 @@ using VideoCore::SurfaceType;
 using namespace Common::Literals;
 using namespace Pica::Shader::Generator;
 
-constexpr u64 STREAM_BUFFER_SIZE = 64_MiB;
-constexpr u64 UNIFORM_BUFFER_SIZE = 8_MiB;
 constexpr u64 TEXTURE_BUFFER_SIZE = 2_MiB;
 
 constexpr vk::BufferUsageFlags BUFFER_USAGE =
@@ -79,9 +78,10 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
       pipeline_cache{instance, scheduler, renderpass_cache, update_queue},
       runtime{instance, scheduler, renderpass_cache, update_queue, image_count},
       res_cache{memory, custom_tex_manager, runtime, regs, renderer},
-      stream_buffer{instance, scheduler, BUFFER_USAGE, STREAM_BUFFER_SIZE},
+      stream_buffer{instance, scheduler, BUFFER_USAGE,
+                    instance.GetMemoryBudget().stream_buffer_bytes},
       uniform_buffer{instance, scheduler, vk::BufferUsageFlagBits::eUniformBuffer,
-                     UNIFORM_BUFFER_SIZE},
+                     instance.GetMemoryBudget().uniform_buffer_bytes},
       texture_buffer{instance, scheduler, vk::BufferUsageFlagBits::eUniformTexelBuffer,
                      TextureBufferSize(instance)},
       texture_lf_buffer{instance, scheduler, vk::BufferUsageFlagBits::eUniformTexelBuffer,
@@ -756,8 +756,16 @@ bool RasterizerVulkan::AccelerateDrawBatch(bool is_indexed) {
 }
 
 bool RasterizerVulkan::AccelerateDrawBatch(bool is_indexed, const VideoCore::DrawHints& hints) {
+    if (hints.subpixel_all_culled) {
+        CITRA_FRAME_DUMP("  vk draw culled: all flat 2D triangles miss 1x pixel centers");
+        return true;
+    }
     if (hints.texel_step_units != 0) {
-        NoteTexelSteppedUnits(hints.texel_step_units);
+        if (hints.native_blur_target) {
+            NoteNativeBlurTarget(hints.texel_step_units);
+        } else {
+            NoteTexelSteppedUnits(hints.texel_step_units);
+        }
     }
     if (regs.pipeline.use_gs != Pica::PipelineRegs::UseGS::No) {
         if (regs.pipeline.gs_config.mode != Pica::PipelineRegs::GSMode::Point) {
@@ -827,8 +835,20 @@ bool RasterizerVulkan::AccelerateDrawBatch(bool is_indexed, const VideoCore::Dra
     return drawn;
 }
 
-bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed) {
-    if (is_indexed) {
+bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed, u64 culled_triangle_mask) {
+    u32 draw_vertex_count = regs.pipeline.num_vertices;
+    bool draw_indexed = is_indexed;
+    s32 draw_vertex_offset = -static_cast<s32>(vertex_info.vs_input_index_min);
+    if (culled_triangle_mask != 0) {
+        draw_vertex_count = SetupFilteredIndexArray(is_indexed, culled_triangle_mask);
+        if (draw_vertex_count == 0) {
+            return true;
+        }
+        draw_indexed = true;
+        if (!is_indexed) {
+            draw_vertex_offset = 0;
+        }
+    } else if (is_indexed) {
         SetupIndexArray();
     }
 
@@ -914,12 +934,12 @@ bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed) {
     draw.bindings = stood_in ? stand_in_bindings : pipeline_cache.CurrentBindings();
     draw.accelerated = true;
     draw.params = {
-        .vertex_count = regs.pipeline.num_vertices,
-        .vertex_offset = -static_cast<s32>(vertex_info.vs_input_index_min),
+        .vertex_count = draw_vertex_count,
+        .vertex_offset = draw_vertex_offset,
         .binding_count = pipeline_info.state.vertex_layout.binding_count,
         .bindings = binding_offsets,
         .in_guest_memory = bindings_in_guest_memory,
-        .is_indexed = is_indexed,
+        .is_indexed = draw_indexed,
     };
     draw.index = index_binding;
     draw.reads_target = own_pixel != 0;
@@ -1073,6 +1093,61 @@ void RasterizerVulkan::SetupIndexArray() {
     index_binding = {stream_buffer.Handle(), static_cast<u32>(index_offset), index_type};
 }
 
+u32 RasterizerVulkan::SetupFilteredIndexArray(bool is_indexed, u64 culled_triangle_mask) {
+    const u32 num_triangles = regs.pipeline.num_vertices / 3;
+    u32 kept_triangles = 0;
+    for (u32 tri = 0; tri < num_triangles; ++tri) {
+        if (((culled_triangle_mask >> tri) & 1) == 0) {
+            kept_triangles++;
+        }
+    }
+    if (kept_triangles == 0) {
+        return 0;
+    }
+
+    const u32 kept_vertices = kept_triangles * 3;
+    const u32 index_buffer_size = kept_vertices * sizeof(u16);
+    auto [index_ptr, index_offset, _] = stream_buffer.Map(index_buffer_size, sizeof(u16));
+    u16* out = reinterpret_cast<u16*>(index_ptr);
+
+    if (is_indexed) {
+        const bool index_u8 = regs.pipeline.index_array.format == 0;
+        const u32 src_bytes = regs.pipeline.num_vertices * (index_u8 ? 1 : 2);
+        const PAddr index_addr = regs.pipeline.vertex_attributes.GetPhysicalBaseAddress() +
+                                 regs.pipeline.index_array.offset;
+        const u8* index_data = memory.GpuRead(index_addr, src_bytes);
+        memory.NoteGpuReference(index_addr, src_bytes, Memory::GpuReference::IndexData);
+        const u16* index_data_16 = reinterpret_cast<const u16*>(index_data);
+        for (u32 tri = 0; tri < num_triangles; ++tri) {
+            if (((culled_triangle_mask >> tri) & 1) != 0) {
+                continue;
+            }
+            const u32 base = tri * 3;
+            for (u32 k = 0; k < 3; ++k) {
+                *out++ = index_u8 ? static_cast<u16>(index_data[base + k]) : index_data_16[base + k];
+            }
+        }
+    } else {
+        const u32 base_offset = regs.pipeline.vertex_offset - vertex_info.vs_input_index_min;
+        for (u32 tri = 0; tri < num_triangles; ++tri) {
+            if (((culled_triangle_mask >> tri) & 1) != 0) {
+                continue;
+            }
+            const u32 base = base_offset + tri * 3;
+            for (u32 k = 0; k < 3; ++k) {
+                *out++ = static_cast<u16>(base + k);
+            }
+        }
+    }
+
+    stream_buffer.Commit(index_buffer_size);
+    index_binding = {stream_buffer.Handle(), static_cast<u32>(index_offset),
+                     vk::IndexType::eUint16};
+    CITRA_FRAME_DUMP("  vk sub-pixel flat cull: kept {}/{} triangles", kept_triangles,
+                     num_triangles);
+    return kept_vertices;
+}
+
 void RasterizerVulkan::DrawTriangles() {
     DrawTriangles(VideoCore::DrawHints{});
 }
@@ -1110,6 +1185,21 @@ void RasterizerVulkan::NoteTexelSteppedUnits(u32 units) {
         if (((units >> unit) & 1) != 0) {
             const auto& config = textures[unit].config;
             res_cache.NoteTexelStepped(config.GetPhysicalAddress(), config.width, config.height);
+        }
+    }
+}
+
+void RasterizerVulkan::NoteNativeBlurTarget(u32 units) {
+    const auto& fb = regs.framebuffer.framebuffer;
+    const PAddr dst_addr = fb.GetColorBufferPhysicalAddress();
+    const u32 dst_w = fb.GetWidth();
+    const u32 dst_h = fb.GetHeight();
+    const auto textures = regs.texturing.GetTextures();
+    for (u32 unit = 0; unit < textures.size(); unit++) {
+        if (((units >> unit) & 1) != 0) {
+            const auto& config = textures[unit].config;
+            res_cache.NoteNativeBlurTarget(config.GetPhysicalAddress(), config.width, config.height,
+                                           dst_addr, dst_w, dst_h);
         }
     }
 }
@@ -1212,21 +1302,26 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::D
     // colour buffer held there, unless it reads the buffer it goes into: a texture unit that
     // takes its memory (a filter over the picture, done in place) reads it before it is
     // written. What the cache makes of that: GetFramebufferSurfaces.
+    const u32 sampled_units = Pica::TextureUsagePolicy::SampledUnits(regs);
     const bool color_overwritten = hints.overwrites_color && needs_color_fb &&
                                    !shadow_rendering && [&] {
+        if (sampled_units == 0) {
+            return true;
+        }
         const auto textures = regs.texturing.GetTextures();
         using TextureType = Pica::TexturingRegs::TextureConfig::TextureType;
-        if (textures[0].enabled && (textures[0].config.type == TextureType::ShadowCube ||
-                                    textures[0].config.type == TextureType::TextureCube)) {
+        if (((sampled_units & 1u) != 0) && (textures[0].config.type == TextureType::ShadowCube ||
+                                            textures[0].config.type == TextureType::TextureCube)) {
             return false;
         }
         // (At the most four bytes a pixel, of the buffer and of a texture)
         const u64 begin = target.color_addr;
         const u64 end = begin + u64{target.width} * target.height * 4;
-        for (const auto& texture : textures) {
-            if (!texture.enabled) {
+        for (u32 unit = 0; unit < textures.size(); ++unit) {
+            if (((sampled_units >> unit) & 1u) == 0) {
                 continue;
             }
+            const auto& texture = textures[unit];
             const u64 first = texture.config.GetPhysicalAddress();
             const u64 bytes = static_cast<u64>(texture.config.width.Value()) *
                               static_cast<u64>(texture.config.height.Value()) * 4;
@@ -1563,6 +1658,16 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::D
         }
     }
 
+    // Snap squeezed 16:9 flat-2D Y coordinates to whole host pixel boundaries so integer guest
+    // quad edges cannot land on Vulkan half-integer pixel centers (N + 0.5).
+    const auto draw_viewport = fb_helper.Viewport();
+    const f32 flat_snap = Pica::WideScreenPolicy::FlatSnapHalfHeight(
+        pica.GetWideScales(), draw_viewport.y, draw_viewport.height);
+    if (vs_data.wide.w != flat_snap) {
+        vs_data.wide.w = flat_snap;
+        vs_data_dirty = true;
+    }
+
     // Sync the LUTs within the texture buffer
     SyncAndUploadLUTs();
     UploadUniforms(accelerate);
@@ -1703,7 +1808,7 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::D
     bool succeeded = true;
     draw_recorded = false;
     if (accelerate) {
-        succeeded = AccelerateDrawBatchInternal(is_indexed);
+        succeeded = AccelerateDrawBatchInternal(is_indexed, hints.subpixel_cull_mask);
     } else {
         const u32 vertex_count = static_cast<u32>(vertex_batch.size());
         const u32 vertex_size = vertex_count * sizeof(HardwareVertex);
@@ -1821,21 +1926,29 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
     own_pixel = 0;
     draw_reads.clear();
     // (The image a surface is in when the draw samples it; a cube's faces are not gathered)
-    const auto reads = [this](const Surface& surface) {
+    const auto reads_image = [this](vk::Image image) {
         if (draw_reads.size() == draw_reads.capacity()) {
             draw_reads_known = false;
         } else {
-            draw_reads.push_back(surface.RawImage());
+            draw_reads.push_back(image);
         }
     };
+    const auto reads = [&reads_image](const Surface& surface) { reads_image(surface.RawImage()); };
+    const bool native_blur_dst =
+        framebuffer->color_id && [&] {
+            const Surface& color_target = res_cache.GetSurface(framebuffer->color_id);
+            return color_target.res_scale.IsNative() &&
+                   res_cache.IsNativeScaleBlurTarget(color_target);
+        }();
 
     // What each binding of the set is to hold is gathered first. Most draws ask for what the
     // draw before them had, and then that draw's set is used again instead of a new one being
     // taken and written; the writing alone was 2% of the emulation thread in one game. Not
     // with a cube in unit 0, which fills its bindings itself and needs the set for that.
+    const u32 sampled_units = Pica::TextureUsagePolicy::SampledUnits(regs);
     const bool cube =
-        pica_textures[0].enabled && (pica_textures[0].config.type == TextureType::ShadowCube ||
-                                     pica_textures[0].config.type == TextureType::TextureCube);
+        ((sampled_units & 1u) != 0) && (pica_textures[0].config.type == TextureType::ShadowCube ||
+                                        pica_textures[0].config.type == TextureType::TextureCube);
     std::array<TextureBinding, 4> wanted{};
     bool reusable = !cube;
     draw_reads_known = !cube;
@@ -1854,12 +1967,12 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
     for (u32 texture_index = 0; texture_index < pica_textures.size(); ++texture_index) {
         const auto& texture = pica_textures[texture_index];
 
-        // If the texture unit is disabled bind a null surface to it. (With the null sampler: a
-        // surface id is no sampler id, though both are slot ids. The cube's, 1, named a sampler
-        // a fresh cache has not made yet, and what its slot held went to the driver as one,
-        // right after a save state was loaded: Fire Emblem Awakening, which leaves a cube in
-        // a unit it switches off.)
-        if (!texture.enabled) {
+        // If the texture unit is disabled or unreferenced by TEV/bump/shadow, bind a null surface
+        // to it without touching the rasterizer cache. (With the null sampler: a surface id is no
+        // sampler id, though both are slot ids. The cube's, 1, named a sampler a fresh cache has
+        // not made yet, and what its slot held went to the driver as one, right after a save state
+        // was loaded: Fire Emblem Awakening, which leaves a cube in a unit it switches off.)
+        if (((sampled_units >> texture_index) & 1u) == 0) {
             const Sampler& null_sampler = res_cache.GetSampler(VideoCore::NULL_SAMPLER_ID);
             switch (texture.config.type.Value()) {
             case TextureType::TextureCube:
@@ -1977,6 +2090,26 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
             // Another unit samples the colour target as well
             texture_view = swapped_sample_view;
         } else if (surface_view != color_view) {
+            using Filter = Pica::TexturingRegs::TextureConfig::TextureFilter;
+            const bool wants_averaged =
+                native_blur_dst && !surface.res_scale.IsNative() && surface.levels == 1 &&
+                surface.type == VideoCore::SurfaceType::Color && surface.sample_count == 1 &&
+                !surface.keeps_etc_blocks && texture.config.min_filter == Filter::Linear &&
+                instance.GetTraits(surface.pixel_format).blit_support;
+            if (wants_averaged) [[unlikely]] {
+                (void)surface.ImageView();
+                vk::Image averaged_image{};
+                texture_view = runtime.AveragedSampleView(surface, averaged_image);
+                const Common::Vec4f averaged_size{static_cast<f32>(surface.width),
+                                                  static_cast<f32>(surface.height), 0.f, 0.f};
+                if (fs_data.tex_size[texture_index] != averaged_size) {
+                    fs_data.tex_size[texture_index] = averaged_size;
+                    fs_data_dirty = true;
+                }
+                bind(texture_index, texture_view, sampler.Handle());
+                reads_image(averaged_image);
+                continue;
+            }
             if (surface.HasPartsLeftBehind() && texel_bounds != nullptr &&
                 texel_bounds->known[texture_index] &&
                 surface.addr == texture.config.GetPhysicalAddress() &&

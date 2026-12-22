@@ -71,6 +71,10 @@ Vote WorkRules::AskAll(u32 Counts::*kind, Ask&& ask) {
         for (auto& entry : entries) {
             entry->rule->OnDone();
         }
+    } else if (result == Vote::Unseen) {
+        for (auto& entry : entries) {
+            entry->rule->OnUnseen();
+        }
     }
     seen.*kind += 1;
     if (result != Vote::Carry) {

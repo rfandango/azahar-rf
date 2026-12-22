@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:paddingHorizontal="@dimen/spacing_large"
+    android:paddingTop="@dimen/spacing_large">
+
+    <TextView
+        android:id="@+id/text_latency_mode"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="@string/latency_mode"
+        android:textAppearance="?attr/textAppearanceTitleSmall" />
+
+    <RadioGroup
+        android:id="@+id/latency_modes"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="@dimen/spacing_small"
+        android:orientation="horizontal" />
+
+    <TextView
+        android:id="@+id/text_run_ahead"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="@dimen/spacing_med"
+        android:text="@string/run_ahead_short"
+        android:textAppearance="?attr/textAppearanceTitleSmall" />
+
+    <RadioGroup
+        android:id="@+id/run_ahead_frames"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="@dimen/spacing_small"
+        android:orientation="horizontal" />
+
+</LinearLayout>

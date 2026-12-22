@@ -20,6 +20,7 @@
 #include "core/hle/service/plgldr/plgldr.h"
 #include "core/movie.h"
 #include "core/perf_stats.h"
+#include "core/run_ahead_controller.h"
 
 namespace Frontend {
 class EmuWindow;
@@ -505,6 +506,39 @@ public:
         return core_loop_thread_id;
     }
 
+    /// Called by GPU::VBlankCallback at the end of each emulated VBlank period.
+    void NoteRunAheadFrameBoundary() {
+        run_ahead.NoteFrameBoundary();
+    }
+
+    /// True while executing a speculative Run-Ahead frame (side effects like disk writes or
+    /// VMA remaps must defer/abort speculation rather than committing irreversible state).
+    bool IsRunAheadSpeculating() const {
+        return run_ahead.IsSpeculating();
+    }
+
+    /// True whenever Run-Ahead is actively engaged (speculating or replaying canonical).
+    bool IsRunAheadActive() const {
+        return run_ahead.IsActive();
+    }
+
+    /// Marks the active speculative Run-Ahead frame as aborted so the frame boundary forces a
+    /// clean rollback and canonical re-execution.
+    void NoteRunAheadSpeculationAbort() {
+        run_ahead.NoteSpeculationAbort();
+    }
+
+    /// Signals that a process VMA / page table was mutated during a Run-Ahead speculative frame,
+    /// requesting both speculation abort and full VMA + page-table restoration on rollback.
+    void NoteRunAheadVmaMutation() {
+        run_ahead.NoteVmaMutation();
+    }
+
+    /// Recommended ADPF work-duration floor in microseconds for Run-Ahead >= 2f (0 when off/idle).
+    [[nodiscard]] s64 GetRunAheadAdpfWorkFloorUs() const noexcept {
+        return run_ahead.AdpfWorkFloorUs();
+    }
+
 private:
     /**
      * Initialize the emulated system.
@@ -623,9 +657,10 @@ private:
     std::optional<u8> m_mem_mode;
     u64 title_id;
 
+    std::atomic<bool> has_pending_signal{false};
     std::mutex signal_mutex;
-    Signal current_signal;
-    u32 signal_param;
+    Signal current_signal{Signal::None};
+    u32 signal_param{};
 
     std::function<bool()> mic_permission_func;
     bool mic_permission_granted = false;
@@ -647,6 +682,9 @@ private:
     int override_gdb_port = -1;
 
     std::thread::id core_loop_thread_id{};
+
+    friend class RunAheadController;
+    RunAheadController run_ahead;
 
     friend class boost::serialization::access;
     template <typename Archive>

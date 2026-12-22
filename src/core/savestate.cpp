@@ -160,18 +160,6 @@ void System::SaveState(u32 slot) const {
         }
     }
 
-    std::ostringstream sstream{std::ios_base::binary};
-    // Serialize
-    oarchive oa{sstream};
-    oa&* this;
-
-    const std::string& str{sstream.str()};
-    const auto data = std::span<const u8>{reinterpret_cast<const u8*>(str.data()), str.size()};
-    auto buffer = Common::Compression::CompressDataZSTDDefault(data);
-    if (buffer.empty()) {
-        throw std::runtime_error("Could not compress save state");
-    }
-
     const u64 movie_id = movie.GetCurrentMovieID();
     const auto path = GetSaveStatePath(title_id, movie_id, slot);
     if (!FileUtil::CreateFullPath(path)) {
@@ -186,36 +174,58 @@ void System::SaveState(u32 slot) const {
         throw std::runtime_error("Could not open file " + write_path);
     }
 
-    CSTHeader header{};
-    header.filetype = header_magic_bytes;
-    header.program_id = title_id;
-    std::string rev_bytes;
-    CryptoPP::StringSource ss(Common::g_scm_rev, true,
-                              new CryptoPP::HexDecoder(new CryptoPP::StringSink(rev_bytes)));
-    std::memcpy(header.revision.data(), rev_bytes.data(), sizeof(header.revision));
-    header.time = std::chrono::duration_cast<std::chrono::seconds>(
-                      std::chrono::system_clock::now().time_since_epoch())
-                      .count();
-    const std::string build_fullname = Common::g_build_fullname;
-    std::memset(header.build_name.data(), 0, sizeof(header.build_name));
-    std::memcpy(header.build_name.data(), build_fullname.c_str(),
-                std::min(build_fullname.length(), sizeof(header.build_name) - 1));
+    // Serialize and compress straight to the file: the full uncompressed state is never held in
+    // memory. Holding it (plus the compressed copy) spiked transient memory use by several
+    // hundred MB per save, enough for low-memory killers to take the app down on devices with
+    // little RAM. The load path already streams the same way.
+    try {
+        CSTHeader header{};
+        header.filetype = header_magic_bytes;
+        header.program_id = title_id;
+        std::string rev_bytes;
+        CryptoPP::StringSource ss(Common::g_scm_rev, true,
+                                  new CryptoPP::HexDecoder(new CryptoPP::StringSink(rev_bytes)));
+        std::memcpy(header.revision.data(), rev_bytes.data(), sizeof(header.revision));
+        header.time = std::chrono::duration_cast<std::chrono::seconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count();
+        const std::string build_fullname = Common::g_build_fullname;
+        std::memset(header.build_name.data(), 0, sizeof(header.build_name));
+        std::memcpy(header.build_name.data(), build_fullname.c_str(),
+                    std::min(build_fullname.length(), sizeof(header.build_name) - 1));
 
-    const std::string build_version = Common::g_build_version;
-    std::memset(header.build_version.data(), 0, sizeof(header.build_version));
-    std::memcpy(header.build_version.data(), build_version.c_str(),
-                std::min(build_version.length(), sizeof(header.build_version) - 1));
+        const std::string build_version = Common::g_build_version;
+        std::memset(header.build_version.data(), 0, sizeof(header.build_version));
+        std::memcpy(header.build_version.data(), build_version.c_str(),
+                    std::min(build_version.length(), sizeof(header.build_version) - 1));
 
-    const bool wrote_ok =
-        file.WriteBytes(&header, sizeof(header)) == sizeof(header) &&
-        file.WriteBytes(buffer.data(), buffer.size()) == buffer.size() && file.IsGood() &&
-        file.Sync() && file.Close();
-    if (!wrote_ok) {
+        if (file.WriteBytes(&header, sizeof(header)) != sizeof(header)) {
+            throw std::runtime_error("Could not write to file " + path);
+        }
+
+        Common::Compression::ZstdOStreamBuf zstd_buf{
+            [&file](const u8* src, std::size_t len) -> std::size_t {
+                const std::size_t written = file.WriteBytes(src, len);
+                if (!file.IsGood()) {
+                    return std::numeric_limits<std::size_t>::max();
+                }
+                return written;
+            }};
+        std::ostream sstream{&zstd_buf};
+        sstream.exceptions(std::ios_base::badbit);
+
+        oarchive oa{sstream};
+        oa&* this;
+
+        if (!zstd_buf.Complete() || !(file.IsGood() && file.Sync() && file.Close())) {
+            throw std::runtime_error("Could not write to file " + path);
+        }
+    } catch (...) {
         file.Close();
         if (use_atomic_tmp) {
             FileUtil::Delete(write_path);
         }
-        throw std::runtime_error("Could not write to file " + path);
+        throw;
     }
 
     if (use_atomic_tmp) {

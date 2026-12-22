@@ -109,6 +109,19 @@ public:
     /// Enable/Disable audio stretching.
     void EnableStretching(bool enable);
 
+    /// Controls Run-Ahead audio muting during hidden rollback/priming replay frames: when true,
+    /// frames already heard (or intermediate priming frames) are suppressed while the presented
+    /// Run-Ahead frame outputs live audio in exact 1:1 lockstep with displayed video. Unmuting
+    /// applies a brief 1 ms crossfade from the last emitted sample to prevent rollback-seam clicks.
+    void SetRunAheadAudioMuted(bool muted);
+    /// Controls Run-Ahead audio pacing mode (0 = off, 1..2 = active depth): suspends audio-thread
+    /// MixFrameAhead and uses gentle Run-Ahead OutputPacer pacing.
+    void SetRunAheadAudioMode(u32 depth);
+    /// True while Run-Ahead audio mode is engaged (depth > 0).
+    [[nodiscard]] bool IsRunAheadAudioActive() const noexcept {
+        return run_ahead_audio_depth.load(std::memory_order_relaxed) > 0;
+    }
+
     /**
      * Adds one frame of CSND output. On hardware CSND and the DSP reach the codec chip on separate
      * I2S lines and the codec mixes them, here the frame is mixed to the DSP output.
@@ -198,6 +211,11 @@ private:
     StereoBuffer16 csnd_pending;
     std::size_t dsp_samples_since_csnd_frame = 0;
     u32 csnd_frames_without_dsp = 0;
+
+    std::atomic<bool> run_ahead_audio_muted{false};
+    std::atomic<u32> run_ahead_audio_depth{0};
+    std::array<s16, 2> last_emitted_sample{};
+    u32 unmute_crossfade_remaining{0};
 
     template <class Archive>
     void serialize(Archive& ar, const unsigned int) {}

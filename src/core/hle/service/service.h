@@ -68,6 +68,10 @@ public:
 
     void HandleSyncRequest(Kernel::HLERequestContext& context) override;
 
+    std::string_view GetRunAheadFamily(std::string_view) const override {
+        return std::string_view{service_name}.substr(0, run_ahead_family_len);
+    }
+
     /// Retrieves name of a function based on the header code. For IPC Recorder.
     std::string GetFunctionName(IPC::Header header) const;
 
@@ -98,11 +102,16 @@ private:
 
     /// Identifier string used to connect to the service.
     std::string service_name;
+    /// Cached prefix length before the first ':' for O(1) Run-Ahead family grouping.
+    std::size_t run_ahead_family_len;
     /// Maximum number of concurrent sessions that this service can handle.
     u32 max_sessions;
 
     /// Function used to safely up-cast pointers to the derived class before invoking a handler.
     InvokerFn* handler_invoker;
+    /// Fast path: non-owning pointer to a process-lifetime cached flat_map keyed by the
+    /// static FunctionInfo array pointer, avoiding 75+ heap allocations per rollback/load.
+    const boost::container::flat_map<u32, FunctionInfoBase>* shared_handlers = nullptr;
     boost::container::flat_map<u32, FunctionInfoBase> handlers;
 };
 
@@ -208,6 +217,11 @@ struct ServiceModuleInfo {
 
 extern const std::array<ServiceModuleInfo, 41> service_module_map;
 
+/// Tag used by Boost.Serialization `load_construct_data` to construct a lightweight service
+/// shell whose serialized members are about to be populated by `serialize()`, skipping boot-time
+/// filesystem I/O, kernel allocations, and host resource initialization.
+struct DeserializeTag {};
+
 } // namespace Service
 
 #define SERVICE_SERIALIZATION(T, MFIELD, TMODULE)                                                  \
@@ -249,6 +263,15 @@ extern const std::array<ServiceModuleInfo, 41> service_module_map;
     template <class Archive>                                                                       \
     void load_construct_data(Archive& ar, T* t, const unsigned int) {                              \
         ::new (t) T(Core::Global<Core::System>());                                                 \
+    }                                                                                              \
+    template void load_construct_data<iarchive>(iarchive & ar, T* t, const unsigned int);          \
+    }
+
+#define SERVICE_CONSTRUCT_DESERIALIZE_IMPL(T)                                                      \
+    namespace boost::serialization {                                                               \
+    template <class Archive>                                                                       \
+    void load_construct_data(Archive& ar, T* t, const unsigned int) {                              \
+        ::new (t) T(Core::Global<Core::System>(), Service::DeserializeTag{});                      \
     }                                                                                              \
     template void load_construct_data<iarchive>(iarchive & ar, T* t, const unsigned int);          \
     }

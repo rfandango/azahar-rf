@@ -75,7 +75,7 @@ void FrameLiveness::Explain() const {
                 found = step.shown ||
                         (in_lines ? live.IntersectsLines(step.writes[0], step.lines)
                                   : live.Intersects(step.writes[0])) ||
-                        live.Intersects(step.writes[1]);
+                        live.Intersects(step.writes[1]) || live.Intersects(step.writes[2]);
                 if (found) {
                     for (const MemoryRange& read : step.reads) {
                         reads.Add(read);
@@ -103,8 +103,8 @@ void FrameLiveness::Explain() const {
             if (!found) {
                 continue;
             }
-            const auto forget = [&who](const MemoryRange& range) {
-                CutOutRange(who, range, &Wanted::range);
+            const auto forget = [&who](const MemoryRange& range, bool same_layout_only = false) {
+                CutOutRange(who, range, &Wanted::range, same_layout_only);
             };
             if (step.replaces) {
                 live.Remove(step.writes[0]);
@@ -112,9 +112,20 @@ void FrameLiveness::Explain() const {
             } else if (step.last_row == 0 && lines_replace && step.lines.line != 0) {
                 live.RemoveLines(step.writes[0], step.lines);
             }
-            if (step.last_row != 0 && step.replaces_depth) {
-                live.Remove(step.writes[1]);
-                forget(step.writes[1]);
+            if (step.last_row != 0) {
+                if (step.replaces_depth && step.replaces_stencil) {
+                    live.Remove(step.writes[1]);
+                    forget(step.writes[1]);
+                } else {
+                    if (step.replaces_depth) {
+                        live.RemoveLayout(step.writes[1]);
+                        forget(step.writes[1], true);
+                    }
+                    if (step.replaces_stencil) {
+                        live.RemoveLayout(step.writes[2]);
+                        forget(step.writes[2], true);
+                    }
+                }
             }
             reads.ForEach([&](const MemoryRange& read) {
                 live.Add(read);

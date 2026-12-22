@@ -19,43 +19,78 @@ SERIALIZE_EXPORT_IMPL(FileSys::DirectRomFSReader)
 namespace FileSys {
 
 std::size_t DirectRomFSReader::ReadFile(std::size_t offset, std::size_t length, u8* buffer) {
-    length = std::min(length, GetSize() - offset);
-    if (length == 0)
+    const std::size_t file_size = GetSize();
+    if (offset >= file_size) {
+        return 0;
+    }
+    length = std::min(length, file_size - offset);
+    if (length == 0) {
         return 0; // Crypto++ does not like zero size buffer
+    }
 
-    const auto segments = BreakupRead(offset, length);
-    std::size_t read_progress = 0;
-
-    // Skip cache if the read is too big
-    if (segments.size() == 1 && segments[0].second > cache_line_size) {
+    // Reads bigger than the cache line size will probably never hit again; skip cache_mutex
+    // completely so large async reads never block small cache hits or CacheReady().
+    if (length > cache_line_size) {
+        std::scoped_lock io_lock(io_mutex);
         length = file->ReadAtBytes(buffer, length, offset);
         LOG_TRACE(Service_FS, "RomFS Cache SKIP: offset={}, length={}", offset, length);
         return length;
     }
 
-    // TODO(PabloMK7): Make cache thread safe, read the comment in CacheReady function.
-    // std::unique_lock<std::shared_mutex> read_guard(cache_mutex);
-    for (const auto& seg : segments) {
-        std::size_t read_size = cache_line_size;
-        std::size_t page = OffsetToPage(seg.first);
-        // Check if segment is in cache
-        auto cache_entry = cache.request(page);
-        if (!cache_entry.first) {
-            // If not found, read from disk and cache the data
-            read_size = file->ReadAtBytes(cache_entry.second.data(), read_size, page);
-            LOG_TRACE(Service_FS, "RomFS Cache MISS: page={}, length={}, into={}", page, seg.second,
-                      (seg.first - page));
-        } else {
-            LOG_TRACE(Service_FS, "RomFS Cache HIT: page={}, length={}, into={}", page, seg.second,
-                      (seg.first - page));
+    const SmallSegments segments = BreakupSmallRead(offset, length);
+    std::size_t read_progress = 0;
+
+    for (std::size_t i = 0; i < segments.count; ++i) {
+        const auto [seg_offset, seg_len] = segments.items[i];
+        const std::size_t page = OffsetToPage(seg_offset);
+        const std::size_t in_page_offset = seg_offset - page;
+
+        bool hit = false;
+        std::size_t copy_amount = 0;
+        {
+            std::unique_lock cache_lock(cache_mutex);
+            if (CachePage* entry = cache.try_get(page)) {
+                hit = true;
+                copy_amount =
+                    (entry->valid_size > in_page_offset)
+                        ? std::min(in_page_offset + seg_len, entry->valid_size) - in_page_offset
+                        : 0;
+                std::memcpy(buffer + read_progress, entry->data.data() + in_page_offset,
+                            copy_amount);
+            }
         }
-        std::size_t copy_amount =
-            (read_size > (seg.first - page))
-                ? std::min((seg.first - page) + seg.second, read_size) - (seg.first - page)
+
+        if (hit) {
+            LOG_TRACE(Service_FS, "RomFS Cache HIT: page={}, length={}, into={}", page, seg_len,
+                      in_page_offset);
+            read_progress += copy_amount;
+            continue;
+        }
+
+        // Cache miss: perform storage I/O outside cache_mutex so CacheReady() and hits stay
+        // unblocked while this worker waits on storage.
+        CachePage fetched{};
+        {
+            std::scoped_lock io_lock(io_mutex);
+            fetched.valid_size = file->ReadAtBytes(fetched.data.data(), cache_line_size, page);
+        }
+        LOG_TRACE(Service_FS, "RomFS Cache MISS: page={}, length={}, into={}", page, seg_len,
+                  in_page_offset);
+
+        copy_amount =
+            (fetched.valid_size > in_page_offset)
+                ? std::min(in_page_offset + seg_len, fetched.valid_size) - in_page_offset
                 : 0;
-        std::memcpy(buffer + read_progress, cache_entry.second.data() + (seg.first - page),
-                    copy_amount);
+        std::memcpy(buffer + read_progress, fetched.data.data() + in_page_offset, copy_amount);
         read_progress += copy_amount;
+
+        {
+            std::unique_lock cache_lock(cache_mutex);
+            auto [already_present, slot] = cache.request(page);
+            if (!already_present) {
+                slot = fetched;
+            }
+        }
     }
     return read_progress;
 }
@@ -65,42 +100,36 @@ bool DirectRomFSReader::AllowsCachedReads() const {
 }
 
 bool DirectRomFSReader::CacheReady(std::size_t file_offset, std::size_t length) {
-    auto segments = BreakupRead(file_offset, length);
-    if (segments.size() == 1 && segments[0].second > cache_line_size) {
-        return false;
-    } else {
-        // TODO(PabloMK7): Since the LRU cache is not thread safe, a lock must be used.
-        // However, this completely breaks the point of using a cache, because
-        // smaller reads may be blocked by bigger reads. For now, always return
-        // data being in cache to prevent the need of a lock, and only read data
-        // asynchronously if it is too big to use the cache.
-        /*
-        std::shared_lock<std::shared_mutex> read_guard(cache_mutex);
-        for (auto it = segments.begin(); it != segments.end(); it++) {
-            if (!cache.contains(OffsetToPage(it->first)))
-                return false;
-        }
-        */
+    if (length == 0) {
         return true;
     }
+    if (length > cache_line_size) {
+        return false;
+    }
+    const std::size_t file_size = GetSize();
+    if (file_offset >= file_size) {
+        return true;
+    }
+    length = std::min(length, file_size - file_offset);
+
+    const SmallSegments segments = BreakupSmallRead(file_offset, length);
+    std::shared_lock read_guard(cache_mutex);
+    for (std::size_t i = 0; i < segments.count; ++i) {
+        if (!cache.contains(OffsetToPage(segments.items[i].first))) {
+            return false;
+        }
+    }
+    return true;
 }
 
-std::vector<std::pair<std::size_t, std::size_t>> DirectRomFSReader::BreakupRead(
-    std::size_t offset, std::size_t length) {
-
-    std::vector<std::pair<std::size_t, std::size_t>> ret;
-
-    // Reads bigger than the cache line size will probably never hit again
-    if (length > cache_line_size) {
-        ret.push_back(std::make_pair(offset, length));
-        return ret;
-    }
-
+DirectRomFSReader::SmallSegments DirectRomFSReader::BreakupSmallRead(std::size_t offset,
+                                                                     std::size_t length) {
+    SmallSegments ret{};
     std::size_t curr_offset = offset;
-    while (length) {
-        std::size_t next_page = OffsetToPage(curr_offset + cache_line_size);
-        std::size_t curr_page_len = std::min(length, next_page - curr_offset);
-        ret.push_back(std::make_pair(curr_offset, curr_page_len));
+    while (length > 0) {
+        const std::size_t next_page = OffsetToPage(curr_offset + cache_line_size);
+        const std::size_t curr_page_len = std::min(length, next_page - curr_offset);
+        ret.items[ret.count++] = {curr_offset, curr_page_len};
         curr_offset = next_page;
         length -= curr_page_len;
     }

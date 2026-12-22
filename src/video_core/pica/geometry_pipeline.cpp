@@ -7,6 +7,7 @@
 #include <boost/serialization/unique_ptr.hpp>
 #include "common/archives.h"
 #include "core/core.h"
+#include "core/run_ahead_archive.h"
 #include "video_core/gpu.h"
 #include "video_core/pica/geometry_pipeline.h"
 #include "video_core/pica/pica_core.h"
@@ -36,6 +37,10 @@ public:
      * @return if the buffer is full and the geometry shader should be invoked
      */
     virtual bool SubmitVertex(const AttributeBuffer& input) = 0;
+
+    virtual u8 GetRunAheadTag() const = 0;
+    virtual void SaveRunAhead(Core::RunAheadWriter& w) const = 0;
+    virtual bool LoadRunAhead(Core::RunAheadReader& r) = 0;
 
 private:
     template <class Archive>
@@ -82,6 +87,32 @@ public:
             return true;
         }
         return false;
+    }
+
+    u8 GetRunAheadTag() const override {
+        return 1;
+    }
+
+    void SaveRunAhead(Core::RunAheadWriter& w) const override {
+        w.WritePod(attribute_buffer);
+        w.WritePod(vs_output_num);
+        const u32 buffer_idx = static_cast<u32>(buffer_cur - attribute_buffer.data());
+        const u32 buffer_size = static_cast<u32>(buffer_end - attribute_buffer.data());
+        w.WritePod(buffer_idx);
+        w.WritePod(buffer_size);
+    }
+
+    bool LoadRunAhead(Core::RunAheadReader& r) override {
+        u32 buffer_idx = 0;
+        u32 buffer_size = 0;
+        if (!r.ReadPod(attribute_buffer) || !r.ReadPod(vs_output_num) || !r.ReadPod(buffer_idx) ||
+            !r.ReadPod(buffer_size) || buffer_idx > attribute_buffer.size() ||
+            buffer_size > attribute_buffer.size()) {
+            return false;
+        }
+        buffer_cur = attribute_buffer.data() + buffer_idx;
+        buffer_end = attribute_buffer.data() + buffer_size;
+        return true;
     }
 
 private:
@@ -183,6 +214,31 @@ public:
         return false;
     }
 
+    u8 GetRunAheadTag() const override {
+        return 2;
+    }
+
+    void SaveRunAhead(Core::RunAheadWriter& w) const override {
+        w.WritePod(need_index);
+        w.WritePod(main_vertex_num);
+        w.WritePod(total_vertex_num);
+        w.WritePod(vs_output_num);
+        const u32 buffer_idx =
+            need_index ? 0u : static_cast<u32>(buffer_cur - setup.uniforms.f.data());
+        w.WritePod(buffer_idx);
+    }
+
+    bool LoadRunAhead(Core::RunAheadReader& r) override {
+        u32 buffer_idx = 0;
+        if (!r.ReadPod(need_index) || !r.ReadPod(main_vertex_num) || !r.ReadPod(total_vertex_num) ||
+            !r.ReadPod(vs_output_num) || !r.ReadPod(buffer_idx) ||
+            buffer_idx > setup.uniforms.f.size()) {
+            return false;
+        }
+        buffer_cur = setup.uniforms.f.data() + buffer_idx;
+        return true;
+    }
+
 private:
     bool need_index = true;
     const RegsInternal& regs;
@@ -260,6 +316,35 @@ public:
             return true;
         }
         return false;
+    }
+
+    u8 GetRunAheadTag() const override {
+        return 3;
+    }
+
+    void SaveRunAhead(Core::RunAheadWriter& w) const override {
+        w.WritePod(vs_output_num);
+        const u32 buffer_offset = static_cast<u32>(buffer_begin - setup.uniforms.f.data());
+        const u32 buffer_idx = static_cast<u32>(buffer_cur - setup.uniforms.f.data());
+        const u32 buffer_size = static_cast<u32>(buffer_end - setup.uniforms.f.data());
+        w.WritePod(buffer_offset);
+        w.WritePod(buffer_idx);
+        w.WritePod(buffer_size);
+    }
+
+    bool LoadRunAhead(Core::RunAheadReader& r) override {
+        u32 buffer_offset = 0;
+        u32 buffer_idx = 0;
+        u32 buffer_size = 0;
+        if (!r.ReadPod(vs_output_num) || !r.ReadPod(buffer_offset) || !r.ReadPod(buffer_idx) ||
+            !r.ReadPod(buffer_size) || buffer_offset > setup.uniforms.f.size() ||
+            buffer_idx > setup.uniforms.f.size() || buffer_size > setup.uniforms.f.size()) {
+            return false;
+        }
+        buffer_begin = setup.uniforms.f.data() + buffer_offset;
+        buffer_cur = setup.uniforms.f.data() + buffer_idx;
+        buffer_end = setup.uniforms.f.data() + buffer_size;
+        return true;
     }
 
 private:
@@ -389,6 +474,42 @@ void GeometryPipeline::SubmitVertex(const AttributeBuffer& input) {
             gs.uniforms.b[15] = true;
         }
     }
+}
+
+void GeometryPipeline::SaveRunAhead(Core::RunAheadWriter& w) const {
+    if (!backend) {
+        w.WritePod(u8{0});
+        return;
+    }
+    w.WritePod(backend->GetRunAheadTag());
+    backend->SaveRunAhead(w);
+}
+
+bool GeometryPipeline::LoadRunAhead(Core::RunAheadReader& r) {
+    u8 tag = 0;
+    if (!r.ReadPod(tag)) {
+        return false;
+    }
+    if (tag == 0) {
+        backend.reset();
+        return true;
+    }
+    if (!backend || backend->GetRunAheadTag() != tag) {
+        switch (tag) {
+        case 1:
+            backend = std::make_unique<GeometryPipeline_Point>(regs, gs_unit);
+            break;
+        case 2:
+            backend = std::make_unique<GeometryPipeline_VariablePrimitive>(regs, gs);
+            break;
+        case 3:
+            backend = std::make_unique<GeometryPipeline_FixedPrimitive>(regs, gs);
+            break;
+        default:
+            return false;
+        }
+    }
+    return backend->LoadRunAhead(r);
 }
 
 template <class Archive>

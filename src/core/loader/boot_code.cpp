@@ -373,6 +373,9 @@ void Restore(Core::System& system) {
     const std::size_t total = std::max(kept.made.size(), state.memory.size());
     state.memory.resize(total, 0);
     std::copy(kept.made.begin(), kept.made.end(), state.memory.begin());
+    if (kept.made.size() < state.memory.size()) {
+        std::fill(state.memory.begin() + kept.made.size(), state.memory.end(), 0);
+    }
     state.DataSegment().size = std::max(state_data_size, data.size);
 
     for (const auto& [address, size] : rewritten) {

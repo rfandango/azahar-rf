@@ -47,9 +47,14 @@ enum class ScreencapPostPermission : u32 {
 class Module final {
 public:
     explicit Module(Core::System& system);
+    Module(Core::System& system, Service::DeserializeTag);
     ~Module();
 
     std::shared_ptr<AppletManager> GetAppletManager() const;
+
+    /// Transfers host input device handles from a previous APT::Module's AppletManager across an
+    /// in-place Run-Ahead rollback.
+    void MoveInputDevicesFrom(Module& other);
 
     std::vector<u8> GetWirelessRebootInfoBuffer() const;
     void SetWirelessRebootInfoBuffer(std::vector<u8> info_buf);
@@ -60,6 +65,27 @@ public:
         ~NSInterface();
 
         std::shared_ptr<Module> GetModule() const;
+
+        std::string_view GetRunAheadFamily(std::string_view) const override {
+            return "APT";
+        }
+        bool IsAlwaysActiveForRunAhead() const override {
+            return true;
+        }
+        bool NeedsRunAheadHostTransfer() const override {
+            return true;
+        }
+        const void* GetRunAheadModuleKey() const override {
+            return apt.get();
+        }
+        void TransferHostStateFrom(Kernel::SessionRequestHandler& prev) override {
+            if (apt) {
+                if (auto prev_mod = static_cast<NSInterface&>(prev).apt;
+                    prev_mod && prev_mod != apt) {
+                    apt->MoveInputDevicesFrom(*prev_mod);
+                }
+            }
+        }
 
     protected:
         std::shared_ptr<Module> apt;
@@ -115,6 +141,24 @@ public:
         ~APTInterface();
 
         std::shared_ptr<Module> GetModule() const;
+
+        bool IsAlwaysActiveForRunAhead() const override {
+            return true;
+        }
+        bool NeedsRunAheadHostTransfer() const override {
+            return true;
+        }
+        const void* GetRunAheadModuleKey() const override {
+            return apt.get();
+        }
+        void TransferHostStateFrom(Kernel::SessionRequestHandler& prev) override {
+            if (apt) {
+                if (auto prev_mod = static_cast<APTInterface&>(prev).apt;
+                    prev_mod && prev_mod != apt) {
+                    apt->MoveInputDevicesFrom(*prev_mod);
+                }
+            }
+        }
 
     protected:
         /**

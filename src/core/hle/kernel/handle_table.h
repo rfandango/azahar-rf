@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <boost/serialization/version.hpp>
+
 #include <array>
 #include <cstddef>
 #include <memory>
@@ -138,3 +140,4 @@ private:
 
 BOOST_CLASS_EXPORT_KEY(Kernel::HandleTable)
 CONSTRUCT_KERNEL_OBJECT(Kernel::HandleTable)
+BOOST_CLASS_VERSION(Kernel::HandleTable, 1)

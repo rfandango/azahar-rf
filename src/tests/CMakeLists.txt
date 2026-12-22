@@ -3,11 +3,15 @@ add_executable(tests
     common/file_util.cpp
     common/param_package.cpp
     common/slot_vector.cpp
+    common/zstd_compression.cpp
     core/core_timing.cpp
+    core/file_sys/bundled_mods.cpp
+    core/file_sys/cia_install.cpp
     core/file_sys/path_parser.cpp
     core/hle/kernel/hle_ipc.cpp
     core/memory/gpu_guard.cpp
     core/memory/memory.cpp
+    core/run_ahead_policy.cpp
     core/memory/vm_manager.cpp
     precompiled_headers.h
     audio_core/hle/hle.cpp
@@ -16,6 +20,7 @@ add_executable(tests
     audio_core/audio_fixures.h
     audio_core/decoder_tests.cpp
     video_core/frame_liveness.cpp
+    video_core/low_latency_policies.cpp
     video_core/pica_policies.cpp
     video_core/pica_types.cpp
     video_core/renderer_policies.cpp
@@ -38,6 +43,9 @@ endif()
 
 target_link_libraries(tests PRIVATE citra_common citra_core video_core audio_core)
 target_link_libraries(tests PRIVATE ${PLATFORM_LIBRARIES} catch2 nihstro-headers Threads::Threads)
+if (ENABLE_VULKAN)
+    target_link_libraries(tests PRIVATE sirit)
+endif()
 
 if (ENABLE_LIBRETRO)
     target_link_libraries(tests PRIVATE $<TARGET_OBJECTS:citra_libretro_common>)

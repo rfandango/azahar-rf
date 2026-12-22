@@ -279,6 +279,16 @@ public:
 
     void ReloadInputDevices();
 
+    /// Transfers host button devices across an in-place Run-Ahead rollback.
+    void MoveInputDevicesFrom(AppletManager& other) {
+        home_button = std::move(other.home_button);
+        power_button = std::move(other.power_button);
+        last_home_button_state = other.last_home_button_state;
+        last_power_button_state = other.last_power_button_state;
+        is_device_reload_pending.store(other.is_device_reload_pending.load(),
+                                       std::memory_order_relaxed);
+    }
+
     /**
      * Clears any existing parameter and places a new one. This function is currently only used by
      * HLE Applets and should be likely removed in the future
@@ -434,6 +444,19 @@ public:
     TargetPlatform GetTargetPlatform();
     ApplicationRunningMode GetApplicationRunningMode();
 
+    /// True while any HLE or LLE library/system applet is loaded or active (HLE applets hold
+    /// non-serializable frontend dialog state and weak_ptr<AppletManager> references).
+    [[nodiscard]] bool HasActiveOrLoadedApplet() const {
+        for (const auto& [id, applet] : hle_applets) {
+            if (applet != nullptr) {
+                return true;
+            }
+        }
+        return applet_slots[static_cast<std::size_t>(AppletSlot::LibraryApplet)].registered ||
+               applet_slots[static_cast<std::size_t>(AppletSlot::SystemApplet)].registered ||
+               (active_slot != AppletSlot::Application && active_slot != AppletSlot::Error);
+    }
+
 private:
     /// APT lock retrieved via GetLockHandle.
     std::shared_ptr<Kernel::Mutex> lock;
@@ -456,7 +479,7 @@ private:
     boost::optional<CaptureBufferInfo> capture_info;
 
     static constexpr size_t FRAMEBUFFER_BACKUP_SIZE = 0xE7000;
-    std::vector<u8> framebuffer_backup = std::vector<u8>(FRAMEBUFFER_BACKUP_SIZE);
+    std::vector<u8> framebuffer_backup;
 
     static constexpr std::size_t NumAppletSlot = 4;
 
@@ -578,6 +601,11 @@ private:
         ar & home_menu_tid_to_start;
         ar & capture_info_suspended_app;
         ar & capture_info;
+        if constexpr (Archive::is_saving::value) {
+            if (!HasActiveOrLoadedApplet() && !framebuffer_backup.empty()) {
+                std::vector<u8>{}.swap(framebuffer_backup);
+            }
+        }
         ar & framebuffer_backup;
         ar & active_slot;
         ar & last_library_launcher_slot;
@@ -593,9 +621,12 @@ private:
         ar & applet_slots;
         ar & library_applet_closing_command;
         ar & next_app_mediatype;
-
-        if (Archive::is_loading::value) {
-            LoadInputDevices();
+        if constexpr (Archive::is_loading::value) {
+            if (!HasActiveOrLoadedApplet() && !framebuffer_backup.empty()) {
+                std::vector<u8>{}.swap(framebuffer_backup);
+            }
+            // Input devices load lazily via `is_device_reload_pending{true}` on the next home
+            // button callback unless transferred in place by `MoveInputDevicesFrom()`.
         }
     }
     friend class boost::serialization::access;

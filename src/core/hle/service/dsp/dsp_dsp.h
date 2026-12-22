@@ -33,6 +33,10 @@ public:
     /// Signal interrupt on pipe
     void SignalInterrupt(InterruptType type, AudioCore::DspPipe pipe);
 
+    bool IsAlwaysActiveForRunAhead() const override {
+        return true;
+    }
+
 private:
     /**
      * DSP_DSP::RecvData service function

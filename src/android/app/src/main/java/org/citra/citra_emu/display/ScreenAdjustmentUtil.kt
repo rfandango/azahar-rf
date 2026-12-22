@@ -146,6 +146,24 @@ class ScreenAdjustmentUtil(private val context: Context, private val windowManag
         SettingsFile.saveSetting(BooleanSetting.SCREEN_SUPERSAMPLING, settings)
     }
 
+    /**
+     * Applies latency mode and run-ahead frame count live without persisting until
+     * [saveLatencySettings] is called.
+     */
+    fun changeLatencySettings(latencyMode: Int, runAheadFrames: Int) {
+        val settings = CitraSettings.activeSettings
+        settings.setByCurrentState(IntSetting.LATENCY_MODE, latencyMode)
+        settings.setByCurrentState(IntSetting.RUN_AHEAD_FRAMES, runAheadFrames)
+        // Update directly to avoid reloadSettings() interrupting audio or recreating surfaces
+        NativeLibrary.setLatencySettings(latencyMode, runAheadFrames)
+    }
+
+    fun saveLatencySettings() {
+        val settings = CitraSettings.activeSettings
+        SettingsFile.saveSetting(IntSetting.LATENCY_MODE, settings)
+        SettingsFile.saveSetting(IntSetting.RUN_AHEAD_FRAMES, settings)
+    }
+
     fun toggleScreenUpright() {
         val uprightBoolean = CitraSettings.activeSettings.get(BooleanSetting.UPRIGHT_SCREEN)
         CitraSettings.activeSettings.setByCurrentState(

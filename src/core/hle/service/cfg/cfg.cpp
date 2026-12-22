@@ -18,6 +18,7 @@
 #include "common/string_util.h"
 #include "common/swap.h"
 #include "core/core.h"
+#include "core/run_ahead_checkpoint_context.h"
 #include "core/file_sys/archive_systemsavedata.h"
 #include "core/file_sys/errors.h"
 #include "core/file_sys/file_backend.h"
@@ -36,16 +37,23 @@
 #include "citra_libretro/core_settings.h"
 #endif
 
-SERVICE_CONSTRUCT_IMPL(Service::CFG::Module)
+SERVICE_CONSTRUCT_DESERIALIZE_IMPL(Service::CFG::Module)
 SERIALIZE_EXPORT_IMPL(Service::CFG::Module)
 
 namespace Service::CFG {
 
+void Module::MoveConfigStateFrom(Module& other) {
+    cfg_config_file_buffer = other.cfg_config_file_buffer;
+    cfg_system_save_data_archive = std::move(other.cfg_system_save_data_archive);
+}
+
 template <class Archive>
 void Module::serialize(Archive& ar, const unsigned int) {
     DEBUG_SERIALIZATION_POINT;
-    ar & cfg_config_file_buffer;
-    ar & cfg_system_save_data_archive;
+    if (!Core::RunAheadCheckpointContext::IsActive()) {
+        ar & cfg_config_file_buffer;
+        ar & cfg_system_save_data_archive;
+    }
     ar & mac_address;
     ar & load_savegame_res.raw;
     ar & preferred_region_code;
@@ -1061,6 +1069,8 @@ Module::Module(Core::System& system_) : system(system_) {
         UpdateConfigNANDSavegame();
     }
 }
+
+Module::Module(Core::System& system_, Service::DeserializeTag) : system(system_) {}
 
 Module::~Module() = default;
 

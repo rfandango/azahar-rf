@@ -358,6 +358,33 @@
         <item>2</item>
     </integer-array>
 
+    <string-array name="latencyModeNames">
+        <item>@string/latency_mode_standard</item>
+        <item>@string/latency_mode_low_latency</item>
+        <item>@string/latency_mode_direct_front_buffer</item>
+    </string-array>
+    <string-array name="latencyModeShortNames">
+        <item>@string/latency_mode_standard</item>
+        <item>@string/latency_mode_low_short</item>
+        <item>@string/latency_mode_ultra_short</item>
+    </string-array>
+    <integer-array name="latencyModeValues">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+    </integer-array>
+
+    <string-array name="runAheadFramesNames">
+        <item>@string/run_ahead_frames_off</item>
+        <item>@string/run_ahead_frames_1</item>
+        <item>@string/run_ahead_frames_2</item>
+    </string-array>
+    <integer-array name="runAheadFramesValues">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+    </integer-array>
+
     <string-array name="textureSamplingNames">
         <item>@string/game_controlled</item>
         <item>@string/nearest_neighbor</item>

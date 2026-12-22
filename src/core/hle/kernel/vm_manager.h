@@ -176,6 +176,11 @@ public:
     ResultVal<std::vector<std::pair<MemoryRef, u32>>> GetBackingBlocksForRange(VAddr address,
                                                                                u32 size);
 
+    /// Restores `vma_map` from a Run-Ahead checkpoint snapshot and updates `page_table` only for
+    /// backing-memory VMAs that changed during the aborted speculative frame.
+    void RestoreVMAMapForRunAhead(std::map<VAddr, VirtualMemoryArea>&& checkpoint_vma_map,
+                                  const std::map<VAddr, VirtualMemoryArea>& prev_vma_map);
+
     /// Each VMManager has its own page table, which is set as the main one when the owning process
     /// is scheduled.
     std::shared_ptr<Memory::PageTable> page_table;

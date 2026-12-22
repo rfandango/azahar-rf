@@ -14,16 +14,18 @@ namespace VideoCore {
 /**
  * Isolated zero-cost recurring small-readback promotion policy for RasterizerCache.
  *
- * Identifies small single-level colour targets (`<= LATE_PIXELS`) that the guest reads back on
- * at least `LATE_STREAK` recurring frames (within `LATE_FRAME_GAP` frames of the previous read),
- * promoting them to asynchronous one-frame-late readbacks so the CPU avoids stalling on the GPU.
+ * Identifies small single-level colour or depth/stencil targets (`<= LATE_PIXELS`) that the guest
+ * reads back on at least `LATE_STREAK` recurring frames (within `LATE_FRAME_GAP` frames of the
+ * previous read), promoting them to asynchronous one-frame-late readbacks so the CPU avoids
+ * stalling on the GPU.
  *
  * Pure C++ with no Vulkan or RasterizerCache dependencies for headless unit testing.
  */
 class LateReadbackPolicy {
 public:
     struct Thresholds {
-        /// Max pixel count of a small colour target eligible for async one-frame-late readback.
+        /// Max pixel count of a small colour or depth/stencil target eligible for async
+        /// one-frame-late readback.
         static constexpr u32 LATE_PIXELS = 256;
         /// Consecutive recurring readback frames required before promoting to late readback.
         static constexpr u32 LATE_STREAK = 8;

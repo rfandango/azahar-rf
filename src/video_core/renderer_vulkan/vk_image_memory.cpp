@@ -14,13 +14,6 @@ namespace Vulkan {
 
 namespace {
 
-/// Three targets of the largest kind in use fit in one (2800x1680 with four bytes a pixel is
-/// 18 MiB), and the kernel takes about a frame and a half for it where it is slow
-constexpr VkDeviceSize BLOCK_SIZE = 64ull << 20;
-/// A block is asked for ahead when less than this is free in all of them together: the size of
-/// the largest image that is made here
-constexpr VkDeviceSize HEADROOM = BLOCK_SIZE / 2;
-
 double MsSince(std::chrono::steady_clock::time_point start) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
         .count();
@@ -28,7 +21,8 @@ double MsSince(std::chrono::steady_clock::time_point start) {
 
 } // Anonymous namespace
 
-ImageMemory::ImageMemory(const Instance& instance_) : instance{instance_} {
+ImageMemory::ImageMemory(const Instance& instance_, VkDeviceSize block_size_)
+    : instance{instance_}, block_size{block_size_}, headroom{block_size_ / 2} {
     // The kind of memory the allocator gives an image that is never mapped
     const VmaAllocationCreateInfo alloc_info = {
         .usage = VMA_MEMORY_USAGE_GPU_ONLY,
@@ -73,7 +67,7 @@ bool ImageMemory::MakeBlock(Block& block, const char* how) {
     const auto start = std::chrono::steady_clock::now();
     const VkMemoryAllocateInfo memory_info = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .allocationSize = BLOCK_SIZE,
+        .allocationSize = block_size,
         .memoryTypeIndex = memory_type,
     };
     const VkResult result = VULKAN_HPP_DEFAULT_DISPATCHER.vkAllocateMemory(device, &memory_info,
@@ -84,14 +78,14 @@ bool ImageMemory::MakeBlock(Block& block, const char* how) {
         return false;
     }
     const VmaVirtualBlockCreateInfo book_info = {
-        .size = BLOCK_SIZE,
+        .size = block_size,
     };
     if (vmaCreateVirtualBlock(&book_info, &block.book) != VK_SUCCESS) {
         VULKAN_HPP_DEFAULT_DISPATCHER.vkFreeMemory(device, block.memory, nullptr);
         return false;
     }
     LOG_INFO(Render_Vulkan, "Image memory: a block of {} MiB from the driver in {:.1f} ms, {}",
-             BLOCK_SIZE >> 20, MsSince(start), how);
+             block_size >> 20, MsSince(start), how);
     return true;
 }
 
@@ -129,7 +123,7 @@ void ImageMemory::Work() {
         lock.lock();
         if (ok) {
             blocks.push_back(block);
-            free_bytes += BLOCK_SIZE;
+            free_bytes += block_size;
         } else {
             failed = true;
         }
@@ -175,7 +169,7 @@ bool ImageMemory::Create(const VkImageCreateInfo& info, VkImage& image, ImagePla
     } else {
         calls.vkGetImageMemoryRequirements(device, image, &need);
     }
-    if (own_memory || need.size > BLOCK_SIZE / 2 ||
+    if (own_memory || need.size > block_size / 2 ||
         (need.memoryTypeBits & (1u << memory_type)) == 0) {
         std::scoped_lock lock{mutex};
         if (not_here++ == 0) {
@@ -184,7 +178,7 @@ bool ImageMemory::Create(const VkImageCreateInfo& info, VkImage& image, ImagePla
                      "get their memory as before",
                      need.size >> 10,
                      own_memory                   ? "the driver wants memory of its own for it"
-                     : need.size > BLOCK_SIZE / 2 ? "more than half a block"
+                     : need.size > block_size / 2 ? "more than half a block"
                                                   : "another kind of memory");
         }
         return give_up();
@@ -239,14 +233,14 @@ bool ImageMemory::Create(const VkImageCreateInfo& info, VkImage& image, ImagePla
                 continue;
             }
             blocks.push_back(block);
-            free_bytes += BLOCK_SIZE;
+            free_bytes += block_size;
         }
         if (waited) {
             waited_ms = MsSince(wait_start);
         }
         free_bytes -= need.size;
         made++;
-        if (free_bytes < HEADROOM && !growing && !failed) {
+        if (free_bytes < headroom && !growing && !failed) {
             growing = true;
             wake.notify_one();
         }
@@ -278,11 +272,11 @@ void ImageMemory::Destroy(VkImage image, ImagePlace& place) {
         free_bytes += place.size;
         // A block left empty goes back to the driver once there is a block's worth free beside
         // it and the headroom: given back sooner, it would be asked for again at the next image
-        if (it->used == 0 && free_bytes >= 2 * BLOCK_SIZE + HEADROOM) {
+        if (it->used == 0 && free_bytes >= 2 * block_size + headroom) {
             vmaDestroyVirtualBlock(it->book);
             retired.push_back(it->memory);
             blocks.erase(it);
-            free_bytes -= BLOCK_SIZE;
+            free_bytes -= block_size;
             wake.notify_one();
         }
         break;

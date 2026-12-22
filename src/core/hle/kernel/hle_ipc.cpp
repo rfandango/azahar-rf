@@ -245,6 +245,7 @@ Result HLERequestContext::WriteToOutgoingCommandBuffer(u32_le* dst_cmdbuf,
     std::size_t command_size = untranslated_size + header.translate_params_size;
     ASSERT(command_size <= IPC::COMMAND_BUFFER_LENGTH);
 
+    kernel.memory.RecordRunAheadWritePtr(dst_cmdbuf, command_size * sizeof(u32));
     std::copy_n(cmd_buf.begin(), untranslated_size, dst_cmdbuf);
 
     const bool should_record = kernel.GetIPCRecorder().IsEnabled();

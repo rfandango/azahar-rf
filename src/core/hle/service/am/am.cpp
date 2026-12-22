@@ -46,10 +46,11 @@
 #include "core/hw/unique_data.h"
 #include "core/loader/loader.h"
 #include "core/loader/smdh.h"
+#include "core/memory.h"
 #include "core/nus_download.h"
 
 SERIALIZE_EXPORT_IMPL(Service::AM::Module)
-SERVICE_CONSTRUCT_IMPL(Service::AM::Module)
+SERVICE_CONSTRUCT_DESERIALIZE_IMPL(Service::AM::Module)
 
 namespace Service::AM {
 
@@ -177,6 +178,7 @@ void NCCHCryptoFile::Write(const u8* buffer, std::size_t length) {
         if (!ncch_header.no_crypto) {
             if (!decryption_authorized) {
                 LOG_ERROR(Service_AM, "Blocked unauthorized encrypted CIA installation.");
+                is_encrypted_error = true;
                 is_error = true;
                 return;
             }
@@ -762,10 +764,16 @@ ResultVal<std::size_t> CIAFile::WriteContentData(u64 offset, std::size_t length,
 
             file.Write(temp.data(), temp.size());
             if (file.IsError()) {
-                // This can never happen in real HW
-                current_content_install_result.result =
-                    Result(ErrCodes::InvalidImportState, ErrorModule::AM,
-                           ErrorSummary::InvalidState, ErrorLevel::Permanent);
+                if (file.IsEncryptedError()) {
+                    current_content_install_result.result =
+                        Result(ErrorDescription::NotAuthorized, ErrorModule::AM,
+                               ErrorSummary::InvalidState, ErrorLevel::Permanent);
+                } else {
+                    // This can never happen in real HW
+                    current_content_install_result.result =
+                        Result(ErrCodes::InvalidImportState, ErrorModule::AM,
+                               ErrorSummary::InvalidState, ErrorLevel::Permanent);
+                }
                 install_results.push_back(current_content_install_result);
                 return current_content_install_result.result;
             }
@@ -1052,10 +1060,16 @@ ResultVal<std::size_t> CIAFile::WriteContentDataIndexed(u16 content_index, u64 o
 
     file.Write(temp.data(), temp.size());
     if (file.IsError()) {
-        // This can never happen in real HW
-        current_content_install_result.result =
-            Result(ErrCodes::InvalidImportState, ErrorModule::AM, ErrorSummary::InvalidState,
-                   ErrorLevel::Permanent);
+        if (file.IsEncryptedError()) {
+            current_content_install_result.result =
+                Result(ErrorDescription::NotAuthorized, ErrorModule::AM, ErrorSummary::InvalidState,
+                       ErrorLevel::Permanent);
+        } else {
+            // This can never happen in real HW
+            current_content_install_result.result =
+                Result(ErrCodes::InvalidImportState, ErrorModule::AM, ErrorSummary::InvalidState,
+                       ErrorLevel::Permanent);
+        }
         install_results.push_back(current_content_install_result);
         return current_content_install_result.result;
     }
@@ -1507,10 +1521,29 @@ InstallStatus InstallCIA(const std::string& path,
                 Core::System::GetInstance(),
                 Service::AM::GetTitleMediaType(container.GetTitleMetadata().GetTitleID()));
 
-            if (container.GetTitleMetadata().HasEncryptedContent(container.GetHeader())) {
+            const FileSys::TitleMetadata& tmd = container.GetTitleMetadata();
+            if (tmd.HasEncryptedContent(container.GetHeader())) {
                 LOG_ERROR(Service_AM, "File {} is encrypted! Aborting...", path);
                 return InstallStatus::ErrorEncrypted;
             }
+
+            // Check present NCCH content headers before writing to NAND/SDMC so CIAs with
+            // unencrypted TMD flags but encrypted inner NCCH contents report ErrorEncrypted
+            // immediately without wiping any previously installed content for the title.
+            for (std::size_t i = 0; i < tmd.GetContentCount(); i++) {
+                if (container.GetContentSize(i) < sizeof(NCCH_Header)) {
+                    continue;
+                }
+                NCCH_Header ncch{};
+                if (in_file->ReadAtBytes(&ncch, sizeof(ncch), container.GetContentOffset(i)) ==
+                        sizeof(ncch) &&
+                    ncch.magic == FileUtil::MakeMagic('N', 'C', 'C', 'H') && !ncch.no_crypto) {
+                    LOG_ERROR(Service_AM, "File {} contains encrypted NCCH content! Aborting...",
+                              path);
+                    return InstallStatus::ErrorEncrypted;
+                }
+            }
+            in_file->Seek(0, SEEK_SET);
 
             std::vector<u8> buffer;
             buffer.resize(0x10000);
@@ -1527,6 +1560,10 @@ InstallStatus InstallCIA(const std::string& path,
                 if (result.Failed()) {
                     LOG_ERROR(Service_AM, "CIA file installation aborted with error code {:08x}",
                               result.Code().raw);
+                    if (result.Code().description.Value() ==
+                        static_cast<u32>(ErrorDescription::NotAuthorized)) {
+                        return InstallStatus::ErrorEncrypted;
+                    }
                     return InstallStatus::ErrorAborted;
                 }
                 total_bytes_read += bytes_read;
@@ -1634,6 +1671,9 @@ InstallStatus CheckCIAToInstall(const std::string& path, bool& is_compressed, bo
         }
 
         for (size_t i = 0; i < tmd.GetContentCount(); i++) {
+            if (container.GetContentSize(i) == 0) {
+                continue;
+            }
             u64 offset = container.GetContentOffset(i);
             NCCH_Header ncch;
             const auto read = in_file->ReadAtBytes(&ncch, sizeof(ncch), offset);
@@ -5333,7 +5373,8 @@ void Module::Interface::Sign(Kernel::HLERequestContext& ctx) {
 
 template <class Archive>
 void Module::serialize(Archive& ar, const unsigned int) {
-    std::scoped_lock lock(am_lists_mutex);
+    // None of the serialized fields below touch am_title_list or am_ticket_list, so do not
+    // lock am_lists_mutex here (background title scans after LoadState would stall the emu thread).
     DEBUG_SERIALIZATION_POINT;
     ar & cia_installing;
     ar & force_old_device_id;
@@ -5891,8 +5932,19 @@ Module::Module(Core::System& _system) : system(_system) {
     system_updater_mutex = system.Kernel().CreateMutex(false, "AM::SystemUpdaterMutex");
 }
 
+Module::Module(Core::System& _system, Service::DeserializeTag) : system(_system) {}
+
 Module::~Module() {
     stop_scan_flag = true;
+}
+
+void Module::CopyTitleCachesFrom(Module& other) {
+    std::scoped_lock lock{am_lists_mutex, other.am_lists_mutex};
+    am_title_list = other.am_title_list;
+    am_ticket_list = other.am_ticket_list;
+    if (other.bundle_cia_handler) {
+        bundle_cia_handler = std::move(other.bundle_cia_handler);
+    }
 }
 
 std::shared_ptr<Module> GetModule(Core::System& system) {

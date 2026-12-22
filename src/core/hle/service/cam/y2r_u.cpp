@@ -21,7 +21,7 @@ SERIALIZE_EXPORT_IMPL(Service::Y2R::Y2R_U)
 namespace Service::Y2R {
 
 template <class Archive>
-void Y2R_U::serialize(Archive& ar, const unsigned int) {
+void Y2R_U::serialize(Archive& ar, const unsigned int file_version) {
     ar& boost::serialization::base_object<Kernel::SessionRequestHandler>(*this);
     ar & completion_event;
     ar & conversion;
@@ -29,6 +29,9 @@ void Y2R_U::serialize(Archive& ar, const unsigned int) {
     ar & temporal_dithering_enabled;
     ar & transfer_end_interrupt_enabled;
     ar & spacial_dithering_enabled;
+    if (file_version >= 1) {
+        ar & is_busy_conversion;
+    }
 }
 
 constexpr std::array<CoefficientSet, 4> standard_coefficients{{

@@ -169,6 +169,17 @@ enum class StandInShaders : u32 {
     On = 2,
 };
 
+/// How frame presentation and pacing balance input latency against hitch tolerance
+enum class LatencyMode : u32 {
+    /// Standard pacing with full hitch cushion
+    Standard = 0,
+    /// Tight timed-FIFO pacing with Auto Frame Delay (all displays and refresh rates)
+    LowLatency = 1,
+    /// Direct ASurfaceControl + FRONT_BUFFER scanout at 60 Hz on >=120 Hz Android 13+ displays;
+    /// automatically falls back to LowLatency at 120 Hz or on unsupported displays
+    DirectFrontBuffer = 2,
+};
+
 /// How the console's screens are brought to the size they are shown in
 enum class ScreenUpscaling : u32 {
     Filter = 0,
@@ -602,6 +613,8 @@ struct Values {
     SwitchableSetting<bool> use_disk_shader_cache{true, Keys::use_disk_shader_cache};
     SwitchableSetting<bool> use_limit_frames_ahead_of_gpu{false,
                                                           Keys::use_limit_frames_ahead_of_gpu};
+    SwitchableSetting<LatencyMode> latency_mode{LatencyMode::Standard, Keys::latency_mode};
+    SwitchableSetting<int> run_ahead_frames{0, Keys::run_ahead_frames};
     SwitchableSetting<bool> use_skip_duplicate_frames{false, Keys::use_skip_duplicate_frames};
     SwitchableSetting<bool> shaders_accurate_mul{true, Keys::shaders_accurate_mul};
     SwitchableSetting<bool> use_vsync{true, Keys::use_vsync};
@@ -785,6 +798,14 @@ struct Values {
 };
 
 extern Values values;
+
+[[nodiscard]] inline bool IsLowLatencyPacingEnabled() {
+    return values.latency_mode.GetValue() != LatencyMode::Standard;
+}
+
+[[nodiscard]] inline bool IsDirectFrontBufferEnabled() {
+    return values.latency_mode.GetValue() == LatencyMode::DirectFrontBuffer;
+}
 
 bool IsConfiguringGlobal();
 void SetConfiguringGlobal(bool is_global);

@@ -28,7 +28,7 @@ struct LivenessLink {
         Mapped, ///< A texture whose rows go with those of the target in a straight line
     };
     How how{How::Whole};
-    /// Rows: 0 for the colour buffer, 1 for the depth buffer
+    /// Rows: 0 for the colour buffer, 1 for depth values, 2 for stencil values
     u8 buffer{};
     /// Mapped: row of the texture = scale * row of the target + offset, both as rows of memory
     f32 scale{};
@@ -52,18 +52,19 @@ struct LivenessLink {
 /// One GPU work item (draw, copy, transfer, fill, or guest read) in the two-frame dataflow graph.
 struct LivenessStep {
     u64 key{};
-    std::array<MemoryRange, 2> writes{};
+    std::array<MemoryRange, 3> writes{};
     boost::container::static_vector<MemoryRange, 12> reads;
     boost::container::static_vector<LivenessLink, 12> links;
     u32 first_row{};
     u32 last_row{};
-    std::array<PAddr, 2> buffer_start{};
-    std::array<u32, 2> row_bytes{};
-    std::array<u32, 2> buffer_layout{};
+    std::array<PAddr, 3> buffer_start{};
+    std::array<u32, 3> row_bytes{};
+    std::array<u32, 3> buffer_layout{};
     LinePattern lines{};
     LivenessKind kind{};
     bool replaces{};
     bool replaces_depth{};
+    bool replaces_stencil{};
     bool renews{};
     bool shown{};
     bool always_carried_out{};

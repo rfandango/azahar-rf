@@ -25,6 +25,8 @@ enum class Semantic : u32 {
     Texcoord0_W,
     Normquat,
     View,
+    WDepth,
+    Tangent,
 };
 
 static bool IsPassThroughTevStage(const Pica::TexturingRegs::TevStageConfig& stage) {
@@ -573,22 +575,49 @@ void FragmentModule::WriteLighting() {
         }
     }
 
-    // If the barycentric extension is enabled, perform quaternion correction here.
-    if (use_fragment_shader_barycentric) {
-        out += "vec4 normquat_0 = normquats[0];\n"
-               "vec4 normquat_1 = mix(normquats[1], -normquats[1], "
-               "bvec4(AreQuaternionsOpposite(normquats[0], normquats[1])));\n"
-               "vec4 normquat_2 = mix(normquats[2], -normquats[2], "
-               "bvec4(AreQuaternionsOpposite(normquats[0], normquats[2])));\n"
-               "vec4 normquat = gl_BaryCoord.x * normquat_0 + gl_BaryCoord.y * normquat_1 + "
-               "gl_BaryCoord.z * normquat_2;\n";
-    }
+    if (use_tangent_basis) {
+        out += "vec3 base_normal = normalize(basis_normal);\n";
+        if (user.use_custom_normal ||
+            lighting.bump_mode == LightingRegs::LightingBumpMode::NormalMap ||
+            lighting.bump_mode == LightingRegs::LightingBumpMode::TangentMap) {
+            out += "vec3 ortho_tangent = basis_tangent - base_normal * dot(basis_tangent, "
+                   "base_normal);\n"
+                   "float ot_len_sq = dot(ortho_tangent, ortho_tangent);\n"
+                   "vec3 base_tangent = ot_len_sq > 0.0 ? ortho_tangent * inversesqrt(ot_len_sq) : "
+                   "normalize(basis_tangent);\n"
+                   "vec3 base_bitangent = cross(base_normal, base_tangent);\n";
+            if (user.use_custom_normal ||
+                lighting.bump_mode == LightingRegs::LightingBumpMode::NormalMap) {
+                out += "vec3 normal = surface_normal.x * base_tangent + surface_normal.y * "
+                       "base_bitangent + surface_normal.z * base_normal;\n"
+                       "vec3 tangent = base_tangent;\n";
+            } else {
+                out += "vec3 normal = base_normal;\n"
+                       "vec3 tangent = surface_tangent.x * base_tangent + surface_tangent.y * "
+                       "base_bitangent + surface_tangent.z * base_normal;\n";
+            }
+        } else {
+            out += "vec3 normal = base_normal;\n"
+                   "vec3 tangent = normalize(basis_tangent);\n";
+        }
+    } else {
+        // If the barycentric extension is enabled, perform quaternion correction here.
+        if (use_fragment_shader_barycentric) {
+            out += "vec4 normquat_0 = normquats[0];\n"
+                   "vec4 normquat_1 = mix(normquats[1], -normquats[1], "
+                   "bvec4(AreQuaternionsOpposite(normquats[0], normquats[1])));\n"
+                   "vec4 normquat_2 = mix(normquats[2], -normquats[2], "
+                   "bvec4(AreQuaternionsOpposite(normquats[0], normquats[2])));\n"
+                   "vec4 normquat = gl_BaryCoord.x * normquat_0 + gl_BaryCoord.y * normquat_1 + "
+                   "gl_BaryCoord.z * normquat_2;\n";
+        }
 
-    // Rotate the surface-local normal by the interpolated normal quaternion to convert it to
-    // eyespace.
-    out += "vec4 normalized_normquat = normalize(normquat);\n"
-           "vec3 normal = quaternion_rotate(normalized_normquat, surface_normal);\n"
-           "vec3 tangent = quaternion_rotate(normalized_normquat, surface_tangent);\n";
+        // Rotate the surface-local normal by the interpolated normal quaternion to convert it to
+        // eyespace.
+        out += "vec4 normalized_normquat = normalize(normquat);\n"
+               "vec3 normal = quaternion_rotate(normalized_normquat, surface_normal);\n"
+               "vec3 tangent = quaternion_rotate(normalized_normquat, surface_tangent);\n";
+    }
 
     if (lighting.enable_shadow) {
         std::string shadow_texture =
@@ -1314,6 +1343,8 @@ void FragmentModule::DefineExtensions() {
             use_fragment_shader_barycentric = false;
         }
     }
+    use_tangent_basis = !profile.has_geometry_shader && !profile.has_fragment_shader_barycentric &&
+                        !profile.has_gl_nv_fragment_shader_barycentric;
     if (config.framebuffer.requested_rgb_blend.RequiresMinMaxEmulation() ||
         config.framebuffer.requested_alpha_blend.RequiresMinMaxEmulation()) [[unlikely]] {
         if (profile.has_gl_ext_framebuffer_fetch) {
@@ -1349,6 +1380,9 @@ void FragmentModule::DefineInterface() {
     define_input("float texcoord0_w", Semantic::Texcoord0_W);
     if (use_fragment_shader_barycentric) {
         define_input("pervertex vec4 normquats[]", Semantic::Normquat);
+    } else if (use_tangent_basis) {
+        define_input("vec3 basis_normal", Semantic::Normquat);
+        define_input("vec3 basis_tangent", Semantic::Tangent);
     } else {
         define_input("vec4 normquat", Semantic::Normquat);
     }

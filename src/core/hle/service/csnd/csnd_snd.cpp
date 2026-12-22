@@ -16,6 +16,7 @@
 #include "core/hle/kernel/process.h"
 #include "core/hle/result.h"
 #include "core/hle/service/csnd/csnd_snd.h"
+#include "core/run_ahead_ram.h"
 
 SERVICE_CONSTRUCT_IMPL(Service::CSND::CSND_SND)
 SERIALIZE_EXPORT_IMPL(Service::CSND::CSND_SND)
@@ -140,7 +141,12 @@ static void WriteShared(ClientData& client, u32 offset, const T& data) {
         LOG_ERROR(Service_CSND, "out of bounds write size=0x{:X} offset=0x{:X}", sizeof(T), offset);
         return;
     }
-    std::memcpy(client.shared_memory->GetPointer(offset), &data, sizeof(T));
+    u8* const dst = client.shared_memory->GetPointer(offset);
+    if (auto* const ra = Core::RunAheadRamDelta::ActiveFaultInstance();
+        ra != nullptr && ra->IsTracking()) [[unlikely]] {
+        ra->RecordWritePtr(dst, sizeof(T));
+    }
+    std::memcpy(dst, &data, sizeof(T));
 }
 
 void CSND_SND::UpdateHardware() {
@@ -580,6 +586,8 @@ void CSND_SND::Initialize(Kernel::HLERequestContext& ctx) {
 
     client->mutex = system.Kernel().CreateMutex(false, "CSND:mutex");
     client->shared_memory = shared_memory.Unwrap();
+    system.Memory().RecordRunAheadWritePtr(client->shared_memory->GetPointer(),
+                                           client->shared_memory->GetSize());
     std::memset(client->shared_memory->GetPointer(), 0, client->shared_memory->GetSize());
     client->master_state_offset = master_state_offset;
     client->channel_state_offset = channel_state_offset;
@@ -639,7 +647,10 @@ void CSND_SND::ExecuteCommands(Kernel::HLERequestContext& ctx) {
     }
 
     if (first_offset + sizeof(Type0Command) <= size) {
-        *client->shared_memory->GetPointer(first_offset + offsetof(Type0Command, finished)) = 1;
+        u8* const fin =
+            client->shared_memory->GetPointer(first_offset + offsetof(Type0Command, finished));
+        system.Memory().RecordRunAheadWritePtr(fin, 1);
+        *fin = 1;
     }
 
     rb.Push(ResultSuccess);

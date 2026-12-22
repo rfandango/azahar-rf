@@ -80,6 +80,9 @@ constexpr std::string_view WideFunction = R"(
 vec4 ApplyWide(vec4 clip_pos) {
     if (abs(clip_pos.w - 1.0) < 0.0001) {
         clip_pos.y *= wide.z;
+        if (wide.w > 0.0) {
+            clip_pos.y = floor(clip_pos.y * wide.w + 0.5) / wide.w;
+        }
     } else {
         clip_pos.xy *= wide.xy;
     }
@@ -120,7 +123,8 @@ static std::string PositionOutput(bool wide) {
 }
 
 static std::string GetVertexInterfaceDeclaration(bool is_output, bool use_clip_planes,
-                                                 bool separable_shader) {
+                                                 bool separable_shader,
+                                                 bool use_tangent_basis = false) {
     std::string out;
 
     const auto append_variable = [&](std::string_view var, int location) {
@@ -135,7 +139,12 @@ static std::string GetVertexInterfaceDeclaration(bool is_output, bool use_clip_p
     append_variable("vec2 texcoord1", ATTRIBUTE_TEXCOORD1);
     append_variable("vec2 texcoord2", ATTRIBUTE_TEXCOORD2);
     append_variable("float texcoord0_w", ATTRIBUTE_TEXCOORD0_W);
-    append_variable("vec4 normquat", ATTRIBUTE_NORMQUAT);
+    if (use_tangent_basis) {
+        append_variable("vec3 basis_normal", ATTRIBUTE_NORMQUAT);
+        append_variable("vec3 basis_tangent", ATTRIBUTE_TANGENT);
+    } else {
+        append_variable("vec4 normquat", ATTRIBUTE_NORMQUAT);
+    }
     append_variable("vec3 view", ATTRIBUTE_VIEW);
     append_variable("float w_depth", ATTRIBUTE_W_DEPTH);
 
@@ -157,7 +166,29 @@ static std::string GetVertexInterfaceDeclaration(bool is_output, bool use_clip_p
     return out;
 }
 
-std::string GenerateTrivialVertexShader(bool use_clip_planes, bool separable_shader, bool wide) {
+static constexpr std::string_view QuaternionToBasisHelper = R"(
+void EmitTangentBasis(vec4 q) {
+    float len_sq = dot(q, q);
+    float s = len_sq > 0.0 ? (2.0 / len_sq) : 0.0;
+    float sx = s * q.x;
+    float sy = s * q.y;
+    float sz = s * q.z;
+    float xx = sx * q.x;
+    float yy = sy * q.y;
+    float zz = sz * q.z;
+    float xy = sx * q.y;
+    float xz = sx * q.z;
+    float xw = sx * q.w;
+    float yz = sy * q.z;
+    float yw = sy * q.w;
+    float zw = sz * q.w;
+    basis_normal = vec3(xz + yw, yz - xw, 1.0 - (xx + yy));
+    basis_tangent = vec3(1.0 - (yy + zz), xy + zw, xz - yw);
+}
+)";
+
+std::string GenerateTrivialVertexShader(bool use_clip_planes, bool separable_shader, bool wide,
+                                        bool use_tangent_basis) {
     std::string out;
     if (separable_shader) {
         out += "#extension GL_ARB_separate_shader_objects : enable\n";
@@ -175,8 +206,12 @@ std::string GenerateTrivialVertexShader(bool use_clip_planes, bool separable_sha
                     ATTRIBUTE_POSITION, ATTRIBUTE_COLOR, ATTRIBUTE_TEXCOORD0, ATTRIBUTE_TEXCOORD1,
                     ATTRIBUTE_TEXCOORD2, ATTRIBUTE_TEXCOORD0_W, ATTRIBUTE_NORMQUAT, ATTRIBUTE_VIEW);
 
-    out += GetVertexInterfaceDeclaration(true, use_clip_planes, separable_shader);
+    out += GetVertexInterfaceDeclaration(true, use_clip_planes, separable_shader,
+                                         use_tangent_basis);
     out += VSUniformBlockDef(wide);
+    if (use_tangent_basis) {
+        out += QuaternionToBasisHelper;
+    }
 
     out += R"(
 void main() {
@@ -185,8 +220,13 @@ void main() {
     texcoord1 = vert_texcoord1;
     texcoord2 = vert_texcoord2;
     texcoord0_w = vert_texcoord0_w;
-    normquat = vert_normquat;
-    view = vert_view;
+)";
+    if (use_tangent_basis) {
+        out += "    EmitTangentBasis(vert_normquat);\n";
+    } else {
+        out += "    normquat = vert_normquat;\n";
+    }
+    out += R"(    view = vert_view;
     vec4 vtx_pos = SanitizeVertex(vert_position);
     if (flip_viewport) {
         vtx_pos.y = -vtx_pos.y;
@@ -280,7 +320,12 @@ std::string GenerateVertexShader(const ShaderSetup& setup, const PicaVSConfig& c
         }
         out += "void EmitVtx() {}\n";
     } else {
-        out += GetVertexInterfaceDeclaration(true, extra.use_clip_planes, separable_shader);
+        const bool use_tangent_basis = extra.use_tangent_basis != 0;
+        out += GetVertexInterfaceDeclaration(true, extra.use_clip_planes, separable_shader,
+                                             use_tangent_basis);
+        if (use_tangent_basis) {
+            out += QuaternionToBasisHelper;
+        }
 
         // output attributes declaration
         for (u32 i = 0; i < config.state.num_outputs; ++i) {
@@ -327,7 +372,11 @@ std::string GenerateVertexShader(const ShaderSetup& setup, const PicaVSConfig& c
             out += "    }\n\n";
         }
 
-        out += "    normquat = GetVertexQuaternion();\n";
+        if (use_tangent_basis) {
+            out += "    EmitTangentBasis(GetVertexQuaternion());\n";
+        } else {
+            out += "    normquat = GetVertexQuaternion();\n";
+        }
         out += "    vec4 vtx_color = vec4(" + semantic(VSOutputAttributes::COLOR_R) + ", " +
                semantic(VSOutputAttributes::COLOR_G) + ", " +
                semantic(VSOutputAttributes::COLOR_B) + ", " +

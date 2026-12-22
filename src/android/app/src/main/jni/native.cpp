@@ -43,6 +43,7 @@
 #include "common/trace_markers.h"
 #include "core/core.h"
 #include "core/file_sys/bundled_mods.h"
+#include "core/heuristics/run_ahead_policy.h"
 #include "core/frontend/applets/default_applets.h"
 #include "core/frontend/camera/factory.h"
 #include "core/hle/service/am/am.h"
@@ -80,6 +81,12 @@
 #include "video_core/debug_utils/debug_utils.h"
 #include "video_core/gpu.h"
 #include "video_core/post_processing.h"
+
+#ifdef ENABLE_VULKAN
+namespace Vulkan {
+void SetDisplayRefreshRates(f32 active_hz, f32 max_supported_hz, bool is_secondary = false);
+}
+#endif
 #include "video_core/renderer_base.h"
 
 namespace {
@@ -674,6 +681,23 @@ void Java_org_citra_citra_1emu_NativeLibrary_swapScreens([[maybe_unused]] JNIEnv
     Camera::NDK::g_rotation = rotation;
 }
 
+void Java_org_citra_citra_1emu_NativeLibrary_setDisplayRefreshInfo([[maybe_unused]] JNIEnv* env,
+                                                                   [[maybe_unused]] jobject obj,
+                                                                   jfloat active_hz,
+                                                                   jfloat max_supported_hz) {
+#ifdef ENABLE_VULKAN
+    Vulkan::SetDisplayRefreshRates(active_hz, max_supported_hz, false);
+#endif
+}
+
+void Java_org_citra_citra_1emu_NativeLibrary_setSecondaryDisplayRefreshInfo(
+    [[maybe_unused]] JNIEnv* env, [[maybe_unused]] jobject obj, jfloat active_hz,
+    jfloat max_supported_hz) {
+#ifdef ENABLE_VULKAN
+    Vulkan::SetDisplayRefreshRates(active_hz, max_supported_hz, true);
+#endif
+}
+
 void Java_org_citra_citra_1emu_NativeLibrary_setScreenUpscaling([[maybe_unused]] JNIEnv* env,
                                                                 [[maybe_unused]] jobject obj,
                                                                 jint upscaling, jint sharpness,
@@ -688,6 +712,22 @@ void Java_org_citra_citra_1emu_NativeLibrary_setScreenUpscaling([[maybe_unused]]
              "Screen upscaling set to {} at {}%{}, output resolution to {}%, supersampling {}",
              upscaling, sharpness, bottom != JNI_FALSE ? ", the bottom screen too" : "", output,
              supersampling != JNI_FALSE ? "on" : "off");
+}
+
+void Java_org_citra_citra_1emu_NativeLibrary_setLatencySettings([[maybe_unused]] JNIEnv* env,
+                                                                [[maybe_unused]] jobject obj,
+                                                                jint latency_mode,
+                                                                jint run_ahead_frames) {
+    const jint clamped_latency = std::clamp(
+        latency_mode, static_cast<jint>(Settings::LatencyMode::Standard),
+        static_cast<jint>(Settings::LatencyMode::DirectFrontBuffer));
+    const int clamped_run_ahead = std::clamp(
+        static_cast<int>(run_ahead_frames), 0,
+        static_cast<int>(Core::RunAheadPolicy::Thresholds::MAX_RUN_AHEAD_FRAMES));
+    Settings::values.latency_mode = static_cast<Settings::LatencyMode>(clamped_latency);
+    Settings::values.run_ahead_frames = clamped_run_ahead;
+    LOG_INFO(Frontend, "Latency mode set to {}, run-ahead frames set to {}", clamped_latency,
+             clamped_run_ahead);
 }
 
 jboolean Java_org_citra_citra_1emu_NativeLibrary_areKeysAvailable([[maybe_unused]] JNIEnv* env,
@@ -838,9 +878,17 @@ jobjectArray Java_org_citra_citra_1emu_NativeLibrary_getInstalledGamePathsImpl(
                                                          const std::string& virtual_name) {
         std::string path = directory + virtual_name;
         if (FileUtil::IsDirectory(path)) {
+            // Save data directories under title/<high>/<low>/data never contain installed titles.
+            if (virtual_name == "data") {
+                return true;
+            }
             path += '/';
             FileUtil::ForeachDirectoryEntry(nullptr, path, ScanDir);
         } else {
+            // Installed titles are always .app contents; skip .tmd/.cmd/save files without probing.
+            if (!virtual_name.ends_with(".app") && !virtual_name.ends_with(".APP")) {
+                return true;
+            }
             if (!FileUtil::Exists(path))
                 return false;
             auto loader = Loader::GetLoader(path);
@@ -1119,19 +1167,24 @@ void Java_org_citra_citra_1emu_NativeLibrary_reloadSettings([[maybe_unused]] JNI
 jdoubleArray Java_org_citra_citra_1emu_NativeLibrary_getPerfStats(JNIEnv* env,
                                                                   [[maybe_unused]] jobject obj) {
     auto& core = Core::System::GetInstance();
-    jdoubleArray j_stats = env->NewDoubleArray(9);
+    jdoubleArray j_stats = env->NewDoubleArray(10);
 
     if (core.IsPoweredOn()) {
         auto results = core.GetAndResetPerfStats();
 
         // Converting the structure into an array makes it easier to pass it to the frontend
-        double stats[9] = {results.system_fps,      results.game_fps,
-                           results.emulation_speed, results.time_vblank_interval,
-                           results.time_hle_svc,    results.time_hle_ipc,
-                           results.time_gpu,        results.time_swap,
-                           results.time_remaining};
+        double stats[10] = {results.system_fps,
+                            results.game_fps,
+                            results.emulation_speed,
+                            results.time_vblank_interval,
+                            results.time_hle_svc,
+                            results.time_hle_ipc,
+                            results.time_gpu,
+                            results.time_swap,
+                            results.time_remaining,
+                            static_cast<double>(results.run_ahead_depth)};
 
-        env->SetDoubleArrayRegion(j_stats, 0, 9, stats);
+        env->SetDoubleArrayRegion(j_stats, 0, 10, stats);
     }
 
     return j_stats;

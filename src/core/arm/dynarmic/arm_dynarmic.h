@@ -58,6 +58,7 @@ public:
     void DumpRecompiledCode(std::FILE* out) const override;
     void ClearExclusiveState() override;
     void SetPageTable(const std::shared_ptr<Memory::PageTable>& page_table) override;
+    bool SyncRunAheadJitMode(bool enable) override;
 
     bool HasSingleInstructionBreakAccuracy() override {
         return false;
@@ -79,6 +80,7 @@ private:
     /// Whether the recompilers made here turn loads from read-only code memory into constants
     /// (Dynarmic::A32::UserConfig::fold_read_only_loads): what the callbacks answer by
     bool fold_read_only_loads = false;
+    bool jit_built_for_run_ahead = false;
 
     u32 fpexc = 0;
     CP15State cp15_state;

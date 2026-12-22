@@ -227,6 +227,7 @@ void RendererBase::EndFrameParts(bool emulation, bool gpu) {
 
         current_frame++;
 
+        system.perf_stats->NotePresentedSystemTime(system.CoreTiming().GetGlobalTimeUs());
         system.perf_stats->EndSystemFrame();
 
         render_window.PollEvents();

@@ -33,7 +33,7 @@
 #include "core/hle/service/cecd/cecd_u.h"
 #include "core/hle/service/cfg/cfg.h"
 
-SERVICE_CONSTRUCT_IMPL(Service::CECD::Module)
+SERVICE_CONSTRUCT_DESERIALIZE_IMPL(Service::CECD::Module)
 SERIALIZE_EXPORT_IMPL(Service::CECD::Module)
 SERIALIZE_EXPORT_IMPL(Service::CECD::Module::SessionData)
 
@@ -1589,6 +1589,8 @@ Module::Module(Core::System& system) : system(system) {
         mboxlist->Close();
     }
 }
+
+Module::Module(Core::System& system, Service::DeserializeTag) : system(system) {}
 
 Module::~Module() = default;
 

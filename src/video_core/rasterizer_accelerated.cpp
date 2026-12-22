@@ -259,7 +259,8 @@ void RasterizerAccelerated::SyncDrawUniforms() {
 
     // How this draw is scaled for a top screen shown at another shape than the console's
     const auto& wide = pica.GetWideScales();
-    if (const Common::Vec4f scales{wide.x, wide.y, wide.flat, 0.f}; scales != vs_data.wide) {
+    const f32 snap_w = wide.snap_flat ? vs_data.wide.w : 0.f;
+    if (const Common::Vec4f scales{wide.x, wide.y, wide.flat, snap_w}; scales != vs_data.wide) {
         vs_data.wide = scales;
         vs_data_dirty = true;
     }

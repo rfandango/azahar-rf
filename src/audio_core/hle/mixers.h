@@ -6,9 +6,11 @@
 
 #include <array>
 #include <boost/serialization/array.hpp>
+#include <boost/serialization/binary_object.hpp>
 #include "audio_core/audio_types.h"
 #include "audio_core/hle/effects.h"
 #include "audio_core/hle/shared_memory.h"
+#include "core/run_ahead_archive.h"
 
 namespace AudioCore::HLE {
 
@@ -25,6 +27,30 @@ public:
 
     DspStatus Tick(DspConfiguration& config, const IntermediateMixSamples& read_samples,
                    IntermediateMixSamples& write_samples, const std::array<QuadFrame32, 3>& input);
+
+    void SaveRunAhead(Core::RunAheadWriter& w) const {
+        w.WritePod(current_frame);
+        w.WritePod(state.intermediate_mixer_volume);
+        w.WritePod(state.aux_bus_enable);
+        w.WritePod(state.intermediate_mix_buffer);
+        for (const auto& d : state.delay_effect) {
+            d.SaveRunAhead(w);
+        }
+        w.WritePod(state.output_format);
+    }
+
+    bool LoadRunAhead(Core::RunAheadReader& r) {
+        if (!r.ReadPod(current_frame) || !r.ReadPod(state.intermediate_mixer_volume) ||
+            !r.ReadPod(state.aux_bus_enable) || !r.ReadPod(state.intermediate_mix_buffer)) {
+            return false;
+        }
+        for (auto& d : state.delay_effect) {
+            if (!d.LoadRunAhead(r)) {
+                return false;
+            }
+        }
+        return r.ReadPod(state.output_format);
+    }
 
     /// Mixes a frame the application has not been asked for yet, see Source::TickAhead. An
     /// auxiliary bus that goes by way of the application is silent for it: the application has

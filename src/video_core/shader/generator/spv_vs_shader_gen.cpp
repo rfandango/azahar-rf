@@ -81,6 +81,48 @@ std::optional<bool> ResolveBoolTest(Instruction instr, KnownBools known_bools) {
     return value != inverted;
 }
 
+/// Converts a quaternion `q = (x, y, z, w)` into sign-invariant rotated basis vectors:
+///   normal  = rotate(normalize(q), (0, 0, 1)) = (s*(xz + yw), s*(yz - xw), 1 - s*(x^2 + y^2))
+///   tangent = rotate(normalize(q), (1, 0, 0)) = (1 - s*(y^2 + z^2), s*(xy + zw), s*(xz - yw))
+/// where s = (dot(q, q) > 0) ? 2 / dot(q, q) : 0.
+/// Quadratic in q so R(+q) == R(-q) identically, eliminating hemisphere-flip artifacts.
+std::pair<Id, Id> EmitQuaternionToBasis(Sirit::Module& m, Id bool_id, Id f32_id, Id vec3_id, Id q) {
+    const Id c0 = m.Constant(f32_id, 0.f);
+    const Id c1 = m.Constant(f32_id, 1.f);
+    const Id c2 = m.Constant(f32_id, 2.f);
+    const Id q_x = m.OpCompositeExtract(f32_id, q, 0u);
+    const Id q_y = m.OpCompositeExtract(f32_id, q, 1u);
+    const Id q_z = m.OpCompositeExtract(f32_id, q, 2u);
+    const Id q_w = m.OpCompositeExtract(f32_id, q, 3u);
+
+    const Id len_sq = m.OpDot(f32_id, q, q);
+    const Id valid = m.OpFOrdGreaterThan(bool_id, len_sq, c0);
+    const Id safe_len_sq = m.OpSelect(f32_id, valid, len_sq, c1);
+    const Id s = m.OpSelect(f32_id, valid, m.OpFDiv(f32_id, c2, safe_len_sq), c0);
+
+    const Id sx = m.OpFMul(f32_id, s, q_x);
+    const Id sy = m.OpFMul(f32_id, s, q_y);
+    const Id sz = m.OpFMul(f32_id, s, q_z);
+
+    const Id xx = m.OpFMul(f32_id, sx, q_x);
+    const Id yy = m.OpFMul(f32_id, sy, q_y);
+    const Id zz = m.OpFMul(f32_id, sz, q_z);
+    const Id xy = m.OpFMul(f32_id, sx, q_y);
+    const Id xz = m.OpFMul(f32_id, sx, q_z);
+    const Id xw = m.OpFMul(f32_id, sx, q_w);
+    const Id yz = m.OpFMul(f32_id, sy, q_z);
+    const Id yw = m.OpFMul(f32_id, sy, q_w);
+    const Id zw = m.OpFMul(f32_id, sz, q_w);
+
+    const Id normal = m.OpCompositeConstruct(vec3_id, m.OpFAdd(f32_id, xz, yw),
+                                             m.OpFSub(f32_id, yz, xw),
+                                             m.OpFSub(f32_id, c1, m.OpFAdd(f32_id, xx, yy)));
+    const Id tangent = m.OpCompositeConstruct(vec3_id, m.OpFSub(f32_id, c1, m.OpFAdd(f32_id, yy, zz)),
+                                              m.OpFAdd(f32_id, xy, zw),
+                                              m.OpFSub(f32_id, xz, yw));
+    return {normal, tangent};
+}
+
 class ControlFlowAnalyzer {
 public:
     ControlFlowAnalyzer(const ProgramCode& program_code_, u32 main_offset, KnownBools known_bools_)
@@ -697,7 +739,12 @@ private:
             out_texcoord1_id = DefineOutput(vec2_id, ATTRIBUTE_TEXCOORD1);
             out_texcoord2_id = DefineOutput(vec2_id, ATTRIBUTE_TEXCOORD2);
             out_texcoord0_w_id = DefineOutput(f32_id, ATTRIBUTE_TEXCOORD0_W);
-            out_normquat_id = DefineOutput(vec4_id, ATTRIBUTE_NORMQUAT);
+            if (extra.use_tangent_basis) {
+                out_normquat_id = DefineOutput(vec3_id, ATTRIBUTE_NORMQUAT);
+                out_tangent_id = DefineOutput(vec3_id, ATTRIBUTE_TANGENT);
+            } else {
+                out_normquat_id = DefineOutput(vec4_id, ATTRIBUTE_NORMQUAT);
+            }
             out_view_id = DefineOutput(vec3_id, ATTRIBUTE_VIEW);
             out_w_depth_id = DefineOutput(f32_id, ATTRIBUTE_W_DEPTH);
 
@@ -1860,9 +1907,18 @@ private:
                 const Id new_x = OpSelect(
                     f32_id, is_flat, cx,
                     OpFMul(f32_id, cx, OpCompositeExtract(f32_id, wide_vec, 0u)));
+                const Id flat_y = OpFMul(f32_id, cy, OpCompositeExtract(f32_id, wide_vec, 2u));
+                const Id snap_h = OpCompositeExtract(f32_id, wide_vec, 3u);
+                const Id do_snap = OpFOrdGreaterThan(bool_id, snap_h, ConstF32(0.f));
+                const Id safe_h = OpSelect(f32_id, do_snap, snap_h, ConstF32(1.f));
+                const Id snapped_flat_y = OpFDiv(
+                    f32_id,
+                    OpFloor(f32_id,
+                            OpFAdd(f32_id, OpFMul(f32_id, flat_y, safe_h), ConstF32(0.5f))),
+                    safe_h);
+                const Id final_flat_y = OpSelect(f32_id, do_snap, snapped_flat_y, flat_y);
                 const Id new_y = OpSelect(
-                    f32_id, is_flat,
-                    OpFMul(f32_id, cy, OpCompositeExtract(f32_id, wide_vec, 2u)),
+                    f32_id, is_flat, final_flat_y,
                     OpFMul(f32_id, cy, OpCompositeExtract(f32_id, wide_vec, 1u)));
                 clip_pos = OpCompositeInsert(vec4_id, new_x, clip_pos, 0u);
                 clip_pos = OpCompositeInsert(vec4_id, new_y, clip_pos, 1u);
@@ -1884,11 +1940,19 @@ private:
                         clip1);
             }
 
-            OpStore(out_normquat_id,
-                    OpCompositeConstruct(vec4_id, semantic(VSOutputAttributes::QUATERNION_X),
-                                         semantic(VSOutputAttributes::QUATERNION_Y),
-                                         semantic(VSOutputAttributes::QUATERNION_Z),
-                                         semantic(VSOutputAttributes::QUATERNION_W)));
+            const Id vtx_quat = OpCompositeConstruct(
+                vec4_id, semantic(VSOutputAttributes::QUATERNION_X),
+                semantic(VSOutputAttributes::QUATERNION_Y),
+                semantic(VSOutputAttributes::QUATERNION_Z),
+                semantic(VSOutputAttributes::QUATERNION_W));
+            if (extra.use_tangent_basis) {
+                const auto [basis_normal, basis_tangent] =
+                    EmitQuaternionToBasis(*this, bool_id, f32_id, vec3_id, vtx_quat);
+                OpStore(out_normquat_id, basis_normal);
+                OpStore(out_tangent_id, basis_tangent);
+            } else {
+                OpStore(out_normquat_id, vtx_quat);
+            }
 
             const Id vtx_color = OpCompositeConstruct(
                 vec4_id, semantic(VSOutputAttributes::COLOR_R),
@@ -1989,6 +2053,7 @@ private:
     Id out_texcoord2_id{};
     Id out_texcoord0_w_id{};
     Id out_normquat_id{};
+    Id out_tangent_id{};
     Id out_view_id{};
     Id out_w_depth_id{};
     Id gl_per_vertex_id{};
@@ -2023,8 +2088,9 @@ namespace {
 /// VSUniformData at set 0, binding 1.
 class FixedOutputModule : public Sirit::Module {
 public:
-    FixedOutputModule(bool use_clip_planes_, bool wide_)
-        : Sirit::Module{SPIRV_VERSION_1_3}, use_clip_planes{use_clip_planes_}, wide{wide_} {}
+    FixedOutputModule(bool use_clip_planes_, bool wide_, bool use_tangent_basis_ = false)
+        : Sirit::Module{SPIRV_VERSION_1_3}, use_clip_planes{use_clip_planes_}, wide{wide_},
+          use_tangent_basis{use_tangent_basis_} {}
 
 protected:
     Id ConstF32(f32 v) {
@@ -2105,7 +2171,12 @@ protected:
         out_texcoord1_id = DefineOutput(vec2_id, ATTRIBUTE_TEXCOORD1);
         out_texcoord2_id = DefineOutput(vec2_id, ATTRIBUTE_TEXCOORD2);
         out_texcoord0_w_id = DefineOutput(f32_id, ATTRIBUTE_TEXCOORD0_W);
-        out_normquat_id = DefineOutput(vec4_id, ATTRIBUTE_NORMQUAT);
+        if (use_tangent_basis) {
+            out_normquat_id = DefineOutput(vec3_id, ATTRIBUTE_NORMQUAT);
+            out_tangent_id = DefineOutput(vec3_id, ATTRIBUTE_TANGENT);
+        } else {
+            out_normquat_id = DefineOutput(vec4_id, ATTRIBUTE_NORMQUAT);
+        }
         out_view_id = DefineOutput(vec3_id, ATTRIBUTE_VIEW);
         out_w_depth_id = DefineOutput(f32_id, ATTRIBUTE_W_DEPTH);
 
@@ -2227,9 +2298,17 @@ protected:
                 bool_id, OpFAbs(f32_id, OpFSub(f32_id, cw, ConstF32(1.f))), ConstF32(0.0001f));
             const Id new_x = OpSelect(f32_id, is_flat, cx,
                                       OpFMul(f32_id, cx, OpCompositeExtract(f32_id, wide_vec, 0u)));
+            const Id flat_y = OpFMul(f32_id, cy, OpCompositeExtract(f32_id, wide_vec, 2u));
+            const Id snap_h = OpCompositeExtract(f32_id, wide_vec, 3u);
+            const Id do_snap = OpFOrdGreaterThan(bool_id, snap_h, ConstF32(0.f));
+            const Id safe_h = OpSelect(f32_id, do_snap, snap_h, ConstF32(1.f));
+            const Id snapped_flat_y = OpFDiv(
+                f32_id,
+                OpFloor(f32_id, OpFAdd(f32_id, OpFMul(f32_id, flat_y, safe_h), ConstF32(0.5f))),
+                safe_h);
+            const Id final_flat_y = OpSelect(f32_id, do_snap, snapped_flat_y, flat_y);
             const Id new_y =
-                OpSelect(f32_id, is_flat,
-                         OpFMul(f32_id, cy, OpCompositeExtract(f32_id, wide_vec, 2u)),
+                OpSelect(f32_id, is_flat, final_flat_y,
                          OpFMul(f32_id, cy, OpCompositeExtract(f32_id, wide_vec, 1u)));
             clip_pos = OpCompositeInsert(vec4_id, new_x, clip_pos, 0u);
             clip_pos = OpCompositeInsert(vec4_id, new_y, clip_pos, 1u);
@@ -2253,6 +2332,7 @@ protected:
 
     const bool use_clip_planes;
     const bool wide;
+    const bool use_tangent_basis;
 
     Id void_id{};
     Id bool_id{};
@@ -2285,6 +2365,7 @@ protected:
     Id out_texcoord2_id{};
     Id out_texcoord0_w_id{};
     Id out_normquat_id{};
+    Id out_tangent_id{};
     Id out_view_id{};
     Id out_w_depth_id{};
     Id gl_per_vertex_id{};
@@ -2292,8 +2373,8 @@ protected:
 
 class TrivialVertexModule : public FixedOutputModule {
 public:
-    TrivialVertexModule(bool use_clip_planes_, bool wide_)
-        : FixedOutputModule{use_clip_planes_, wide_} {}
+    TrivialVertexModule(bool use_clip_planes_, bool wide_, bool use_tangent_basis_)
+        : FixedOutputModule{use_clip_planes_, wide_, use_tangent_basis_} {}
 
     void Generate() {
         DefineCommonTypesAndOutputs();
@@ -2322,7 +2403,14 @@ public:
         OpStore(out_texcoord1_id, OpLoad(vec2_id, in_tc1));
         OpStore(out_texcoord2_id, OpLoad(vec2_id, in_tc2));
         OpStore(out_texcoord0_w_id, OpLoad(f32_id, in_tc0_w));
-        OpStore(out_normquat_id, OpLoad(vec4_id, in_normquat));
+        if (use_tangent_basis) {
+            const auto [basis_normal, basis_tangent] =
+                EmitQuaternionToBasis(*this, bool_id, f32_id, vec3_id, OpLoad(vec4_id, in_normquat));
+            OpStore(out_normquat_id, basis_normal);
+            OpStore(out_tangent_id, basis_tangent);
+        } else {
+            OpStore(out_normquat_id, OpLoad(vec4_id, in_normquat));
+        }
         OpStore(out_view_id, OpLoad(vec3_id, in_view));
         EmitPositionAndClip(OpLoad(vec4_id, in_pos));
 
@@ -2450,8 +2538,9 @@ private:
 
 } // namespace
 
-std::vector<u32> GenerateTrivialVertexShader(bool use_clip_planes, bool wide) {
-    TrivialVertexModule module{use_clip_planes, wide};
+std::vector<u32> GenerateTrivialVertexShader(bool use_clip_planes, bool wide,
+                                             bool use_tangent_basis) {
+    TrivialVertexModule module{use_clip_planes, wide, use_tangent_basis};
     module.Generate();
     return module.Assemble();
 }

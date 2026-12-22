@@ -22,7 +22,7 @@
 #include "input_common/main.h"
 
 SERIALIZE_EXPORT_IMPL(Service::PTM::Module)
-SERVICE_CONSTRUCT_IMPL(Service::PTM::Module)
+SERVICE_CONSTRUCT_DESERIALIZE_IMPL(Service::PTM::Module)
 
 namespace Service::PTM {
 
@@ -268,11 +268,11 @@ static GameCoin ReadGameCoinData() {
 }
 
 Module::Module(Core::System& system_) : system(system_) {
-    // Open the SharedExtSaveData archive 0xF000000B and create the gamecoin.dat file if it doesn't
-    // exist
+    // Open the SharedExtSaveData archive 0xF000000B and create the gamecoin.dat file if it
+    // doesn't exist
     const std::string& nand_directory = FileUtil::GetUserPath(FileUtil::UserPath::NANDDir);
-    FileSys::ArchiveFactory_ExtSaveData extdata_archive_factory(nand_directory,
-                                                                FileSys::ExtSaveDataType::Shared);
+    FileSys::ArchiveFactory_ExtSaveData extdata_archive_factory(
+        nand_directory, FileSys::ExtSaveDataType::Shared);
     const FileSys::Path archive_path(ptm_shared_extdata_id);
     const auto archive_result = extdata_archive_factory.Open(archive_path, 0);
     // If the archive didn't exist, write the default game coin file
@@ -292,6 +292,20 @@ Module::Module(Core::System& system_) : system(system_) {
                                               update_shared_page_event);
         });
     system.CoreTiming().ScheduleEvent(0, update_shared_page_event);
+}
+
+Module::Module(Core::System& system_, Service::DeserializeTag) : system(system_) {
+    constexpr u64 update_nanoseconds =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::seconds(1)).count();
+
+    update_shared_page_event = system.CoreTiming().RegisterEvent(
+        "PTM::UpdateSharedPage",
+        [this, update_nanoseconds](std::uintptr_t user_data, s64 cycles_late) {
+            UpdateSharedPage();
+
+            system.CoreTiming().ScheduleEvent(nsToCycles(update_nanoseconds) - cycles_late,
+                                              update_shared_page_event);
+        });
 }
 
 template <class Archive>

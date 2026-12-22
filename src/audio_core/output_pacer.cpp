@@ -23,7 +23,23 @@ constexpr double FramesIn(double milliseconds) {
 // The margin: what the queue should still hold at its lowest
 constexpr double MARGIN_START = FramesIn(16.0);
 constexpr double MARGIN_LEAST = FramesIn(10.0);
+/// Minimum queue margin (10 ms) for 1-frame Run-Ahead: keeps typical FIFO depth (~19 ms) right
+/// alongside 0f (~17 ms) while staying safely above CLOSE_CALL (6 ms) through ~2.5 ms rollbacks.
+constexpr double RUN_AHEAD_MARGIN_FLOOR_1F = FramesIn(10.0);
+/// Minimum queue margin (12 ms) for 2-frame Run-Ahead: adds 2 ms of headroom for ~3 ms 2f
+/// rollbacks while keeping typical FIFO depth (~21 ms) tightly aligned with visuals.
+constexpr double RUN_AHEAD_MARGIN_FLOOR_2F = FramesIn(12.0);
 constexpr double MARGIN_MOST = FramesIn(50.0);
+
+constexpr double RunAheadMinMargin(u32 run_ahead_depth) {
+    if (run_ahead_depth >= 2) {
+        return RUN_AHEAD_MARGIN_FLOOR_2F;
+    }
+    if (run_ahead_depth == 1) {
+        return RUN_AHEAD_MARGIN_FLOOR_1F;
+    }
+    return MARGIN_LEAST;
+}
 /// Less than this left counts as having come close to running out
 constexpr double CLOSE_CALL = FramesIn(6.0);
 constexpr double CLOSE_CALL_RAISE = FramesIn(2.0);
@@ -97,6 +113,18 @@ constexpr double STEADY_STEP = 0.0002;
 /// reported, down to this much over it
 constexpr double STEADY_SPARE_FROM = FramesIn(30.0);
 constexpr double STEADY_SPARE_KEEP = FramesIn(8.0);
+/// Gentle pitch-correction cap (+/-0.4%, below human pitch-discrimination threshold) used while
+/// Run-Ahead is active at full speed so 0f<->1f<->2f depth/margin transitions settle silently over
+/// a few seconds instead of bending pitch by 2-6%.
+constexpr double RUN_AHEAD_GENTLE_MOST = 0.004;
+/// Minimum recent queue fill (3 ms) required to stay in gentle Run-Ahead pacing before falling
+/// back to emergency empty-slowdown protection.
+constexpr double RUN_AHEAD_GENTLE_LOW_FLOOR = FramesIn(3.0);
+/// Maximum excess queue fill above margin (50 ms) handled by gentle Run-Ahead pacing before
+/// falling back to faster catch-up.
+constexpr double RUN_AHEAD_GENTLE_HIGH_CAP = FramesIn(50.0);
+/// Minimum smoothed emulation speed (97%) for gentle Run-Ahead pacing.
+constexpr double RUN_AHEAD_GENTLE_MIN_SPEED = 0.97;
 
 /// Frames over which the sound is faded out and in
 constexpr std::size_t FADE_FRAMES = 96;
@@ -172,7 +200,8 @@ bool OutputPacer::TakeInputFrame() {
     return true;
 }
 
-void OutputPacer::UpdateRate(std::size_t waiting, std::size_t num_frames, double measured) {
+void OutputPacer::UpdateRate(std::size_t waiting, std::size_t num_frames, double measured,
+                             u32 run_ahead_depth) {
     // The speed sound is produced at, followed smoothly
     const double difference = (measured - speed) / CLEARLY_ANOTHER_SPEED;
     const double clearly = std::min(1.0, difference * difference);
@@ -210,6 +239,25 @@ void OutputPacer::UpdateRate(std::size_t waiting, std::size_t num_frames, double
         return;
     }
 
+    if (run_ahead_depth > 0 && speed >= RUN_AHEAD_GENTLE_MIN_SPEED &&
+        lowest_now >= RUN_AHEAD_GENTLE_LOW_FLOOR && off <= RUN_AHEAD_GENTLE_HIGH_CAP) {
+        // Full-speed Run-Ahead: settle 0f<->1f<->2f depth/margin transitions at an inaudible
+        // +/-0.4% with steady-mode slew instead of engaging aggressive level/empty gains that
+        // audibly bend pitch when switching Run-Ahead modes live.
+        speed = measured;
+        trim = 0.0;
+        const double correction =
+            std::clamp(STEADY_GAIN * off, -RUN_AHEAD_GENTLE_MOST, RUN_AHEAD_GENTLE_MOST);
+        rate_target =
+            std::clamp(measured * (1.0 + correction), rate - STEADY_STEP, rate + STEADY_STEP);
+        CITRA_TRACE_SET_COUNTER("azahar.audio_rate_e5", static_cast<s64>(rate_target * 1e5));
+        CITRA_TRACE_SET_COUNTER("azahar.audio_lowest_us",
+                                static_cast<s64>(lowest * 1e6 / native_sample_rate));
+        CITRA_TRACE_SET_COUNTER("azahar.audio_margin_us",
+                                static_cast<s64>(margin * 1e6 / native_sample_rate));
+        return;
+    }
+
     if (std::abs(off) < PLAINLY_TOO_MUCH) {
         trim = std::clamp(trim + TRIM_GAIN * off * static_cast<double>(num_frames), -TRIM_MOST,
                           TRIM_MOST);
@@ -236,7 +284,7 @@ void OutputPacer::UpdateRate(std::size_t waiting, std::size_t num_frames, double
                             static_cast<s64>(margin * 1e6 / native_sample_rate));
 }
 
-void OutputPacer::UpdateMargin(std::size_t left, std::size_t num_frames) {
+void OutputPacer::UpdateMargin(std::size_t left, std::size_t num_frames, u32 run_ahead_depth) {
     recent_left[recent_next] = left;
     recent_next = (recent_next + 1) % recent_left.size();
 
@@ -247,6 +295,11 @@ void OutputPacer::UpdateMargin(std::size_t left, std::size_t num_frames) {
         frames_since_review = 0;
         lowest_since_review = std::numeric_limits<std::size_t>::max();
         return;
+    }
+
+    const double min_margin = RunAheadMinMargin(run_ahead_depth);
+    if (margin < min_margin) {
+        margin = min_margin;
     }
 
     frames_since_raise += num_frames;
@@ -261,8 +314,8 @@ void OutputPacer::UpdateMargin(std::size_t left, std::size_t num_frames) {
     frames_since_review += num_frames;
     if (static_cast<double>(frames_since_review) >= REVIEW_INTERVAL) {
         if (static_cast<double>(frames_since_raise) >= RAISE_HOLD &&
-            static_cast<double>(lowest_since_review) > MARGIN_LEAST + REVIEW_SLACK) {
-            margin = std::max(margin - REVIEW_LOWER, MARGIN_LEAST);
+            static_cast<double>(lowest_since_review) > min_margin + REVIEW_SLACK) {
+            margin = std::max(margin - REVIEW_LOWER, min_margin);
         }
         frames_since_review = 0;
         lowest_since_review = std::numeric_limits<std::size_t>::max();
@@ -270,11 +323,22 @@ void OutputPacer::UpdateMargin(std::size_t left, std::size_t num_frames) {
 }
 
 OutputPacer::Result OutputPacer::Render(OutputFifo& fifo, s16* buffer, std::size_t num_frames,
-                                        double production_speed, Refill refill) {
+                                        double production_speed, Refill refill,
+                                        u32 run_ahead_depth) {
     if (steady != static_cast<bool>(refill)) {
         steady = static_cast<bool>(refill);
         if (steady) {
             margin = STEADY_TARGET;
+            // Reset stale high recent_left entries from Run-Ahead's larger margin so exiting
+            // 1f/2f -> 0f does not immediately drop 30-50 ms of audio via spare_frames.
+            recent_left.fill(static_cast<std::size_t>(STEADY_TARGET));
+            lowest_lately = STEADY_TARGET;
+        }
+    }
+    if (!steady && run_ahead_depth > 0) {
+        const double floor_margin = RunAheadMinMargin(run_ahead_depth);
+        if (margin < floor_margin) {
+            margin = floor_margin;
         }
     }
     std::size_t waiting = fifo.Size() + (input_end - input_next);
@@ -329,7 +393,7 @@ OutputPacer::Result OutputPacer::Render(OutputFifo& fifo, s16* buffer, std::size
                 frames_waiting += num_frames;
             }
             std::memset(buffer, 0, num_frames * 2 * sizeof(s16));
-            UpdateMargin(waiting, num_frames);
+            UpdateMargin(waiting, num_frames, run_ahead_depth);
             return {num_frames, rate, static_cast<std::size_t>(margin), waiting, 0, 0};
         }
         // The emulation paused for longer than the margin. A short pause is worth covering the
@@ -349,7 +413,7 @@ OutputPacer::Result OutputPacer::Render(OutputFifo& fifo, s16* buffer, std::size
         state = State::Playing;
     }
 
-    UpdateRate(waiting, num_frames, production_speed);
+    UpdateRate(waiting, num_frames, production_speed, run_ahead_depth);
 
     // More than enough at its lowest: the emulation caught up after a hold-up that was covered
     // by frames mixed ahead, or made more sound than time passed. Rather than play it down
@@ -457,7 +521,7 @@ OutputPacer::Result OutputPacer::Render(OutputFifo& fifo, s16* buffer, std::size
         frames_waiting += silent_frames;
     }
 
-    UpdateMargin(left_in_fifo + (input_end - input_next), num_frames);
+    UpdateMargin(left_in_fifo + (input_end - input_next), num_frames, run_ahead_depth);
     return Result{
         .silent_frames = silent_frames,
         .rate = rate,

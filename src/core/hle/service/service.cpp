@@ -3,6 +3,8 @@
 // Refer to the misc/licenses/gplv2.txt file included.
 
 #include <algorithm>
+#include <mutex>
+#include <unordered_map>
 #include <fmt/format.h>
 #include "common/assert.h"
 #include "common/hacks/hack_manager.h"
@@ -130,7 +132,11 @@ const std::array<ServiceModuleInfo, 41> service_module_map{
 
 ServiceFrameworkBase::ServiceFrameworkBase(const char* service_name, u32 max_sessions,
                                            InvokerFn* handler_invoker)
-    : service_name(service_name), max_sessions(max_sessions), handler_invoker(handler_invoker) {}
+    : service_name(service_name), max_sessions(max_sessions), handler_invoker(handler_invoker) {
+    const auto colon_pos = this->service_name.find(':');
+    run_ahead_family_len =
+        colon_pos == std::string::npos ? this->service_name.size() : colon_pos;
+}
 
 ServiceFrameworkBase::~ServiceFrameworkBase() = default;
 
@@ -147,6 +153,46 @@ void ServiceFrameworkBase::InstallAsNamedPort(Kernel::KernelSystem& kernel) {
 }
 
 void ServiceFrameworkBase::RegisterHandlersBase(const FunctionInfoBase* functions, std::size_t n) {
+    if (shared_handlers == nullptr && handlers.empty()) {
+        struct HandlerCacheKey {
+            const void* invoker;
+            const FunctionInfoBase* table;
+            std::size_t count;
+
+            bool operator==(const HandlerCacheKey&) const = default;
+        };
+        struct HandlerCacheKeyHash {
+            std::size_t operator()(const HandlerCacheKey& key) const noexcept {
+                std::size_t h = std::hash<const void*>{}(key.invoker);
+                h ^= std::hash<const void*>{}(key.table) + 0x9e3779b97f4a7c15ULL + (h << 6) +
+                     (h >> 2);
+                h ^= std::hash<std::size_t>{}(key.count) + 0x9e3779b97f4a7c15ULL + (h << 6) +
+                     (h >> 2);
+                return h;
+            }
+        };
+        static std::mutex cache_mutex;
+        static std::unordered_map<HandlerCacheKey,
+                                  std::unique_ptr<boost::container::flat_map<u32, FunctionInfoBase>>,
+                                  HandlerCacheKeyHash>
+            handler_cache;
+        const HandlerCacheKey key{reinterpret_cast<const void*>(handler_invoker), functions, n};
+        std::scoped_lock lock{cache_mutex};
+        auto& entry = handler_cache[key];
+        if (!entry) {
+            entry = std::make_unique<boost::container::flat_map<u32, FunctionInfoBase>>();
+            entry->reserve(n);
+            for (std::size_t i = 0; i < n; ++i) {
+                entry->emplace_hint(entry->cend(), functions[i].command_id, functions[i]);
+            }
+        }
+        shared_handlers = entry.get();
+        return;
+    }
+    if (shared_handlers != nullptr) {
+        handlers = *shared_handlers;
+        shared_handlers = nullptr;
+    }
     handlers.reserve(handlers.size() + n);
     for (std::size_t i = 0; i < n; ++i) {
         // Usually this array is sorted by id already, so hint to insert at the end
@@ -178,8 +224,9 @@ void ServiceFrameworkBase::ReportUnimplementedFunction(u32* cmd_buf, const Funct
 }
 
 void ServiceFrameworkBase::HandleSyncRequest(Kernel::HLERequestContext& context) {
-    auto itr = handlers.find(context.CommandHeader().command_id.Value());
-    const FunctionInfoBase* info = itr == handlers.end() ? nullptr : &itr->second;
+    const auto& table = shared_handlers != nullptr ? *shared_handlers : handlers;
+    auto itr = table.find(context.CommandHeader().command_id.Value());
+    const FunctionInfoBase* info = itr == table.end() ? nullptr : &itr->second;
     if (info == nullptr || info->handler_callback == nullptr) {
         context.ReportUnimplemented();
         return ReportUnimplementedFunction(context.CommandBuffer(), info);
@@ -207,8 +254,9 @@ void ServiceFrameworkBase::HandleSyncRequest(Kernel::HLERequestContext& context)
 }
 
 std::string ServiceFrameworkBase::GetFunctionName(IPC::Header header) const {
-    auto itr = handlers.find(header.command_id.Value());
-    if (itr == handlers.end()) {
+    const auto& table = shared_handlers != nullptr ? *shared_handlers : handlers;
+    auto itr = table.find(header.command_id.Value());
+    if (itr == table.end()) {
         return "";
     }
 

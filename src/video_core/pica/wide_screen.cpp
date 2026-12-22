@@ -154,7 +154,8 @@ WideScales PicaCore::DecideWideScales(bool is_indexed) {
                        this->rasterizer->HoldsNewer(texture.config.GetPhysicalAddress(), size);
             });
         },
-        [this, is_indexed](DrawBox& box) { return SmallDrawBox(is_indexed, box, false); });
+        [this, is_indexed](DrawBox& box) { return SmallDrawBox(is_indexed, box, false); },
+        [this, is_indexed]() { return IsMultiQuadFullScreenFlat(is_indexed); });
 }
 
 } // namespace Pica

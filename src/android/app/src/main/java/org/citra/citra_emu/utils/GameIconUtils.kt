@@ -4,6 +4,7 @@
 
 package org.citra.citra_emu.utils
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.widget.ImageView
 import androidx.core.graphics.drawable.toDrawable
@@ -23,13 +24,20 @@ import org.citra.citra_emu.R
 import org.citra.citra_emu.model.Game
 
 class GameIconFetcher(private val game: Game, private val options: Options) : Fetcher {
-    override suspend fun fetch(): FetchResult = DrawableResult(
-        drawable = getGameIcon(game.icon)!!.toDrawable(options.context.resources),
-        isSampled = false,
-        dataSource = DataSource.DISK
-    )
+    override suspend fun fetch(): FetchResult {
+        val bitmap = getGameIcon(game.icon)
+            ?: throw IllegalStateException("Game icon missing for ${game.filename}")
+        return DrawableResult(
+            drawable = bitmap.toDrawable(options.context.resources),
+            isSampled = false,
+            dataSource = DataSource.DISK
+        )
+    }
 
     private fun getGameIcon(vector: IntArray?): Bitmap? {
+        if (vector == null || vector.isEmpty()) {
+            return null
+        }
         val bitmap = Bitmap.createBitmap(48, 48, Bitmap.Config.RGB_565)
         bitmap.copyPixelsFromBuffer(IntBuffer.wrap(vector))
         return bitmap
@@ -42,23 +50,34 @@ class GameIconFetcher(private val game: Game, private val options: Options) : Fe
 }
 
 class GameIconKeyer : Keyer<Game> {
-    override fun key(data: Game, options: Options): String = data.path
+    override fun key(data: Game, options: Options): String =
+        "${data.path}#${data.titleId}#${data.icon?.contentHashCode() ?: 0}"
 }
 
 object GameIconUtils {
-    fun loadGameIcon(activity: FragmentActivity, game: Game, imageView: ImageView) {
-        val imageLoader = ImageLoader.Builder(activity)
-            .components {
-                add(GameIconKeyer())
-                add(GameIconFetcher.Factory())
-            }
-            .memoryCache {
-                MemoryCache.Builder(activity)
-                    .maxSizePercent(0.25)
-                    .build()
-            }
-            .build()
+    @Volatile
+    private var sharedImageLoader: ImageLoader? = null
 
+    private fun getImageLoader(context: Context): ImageLoader {
+        sharedImageLoader?.let { return it }
+        return synchronized(this) {
+            sharedImageLoader ?: ImageLoader.Builder(context.applicationContext)
+                .components {
+                    add(GameIconKeyer())
+                    add(GameIconFetcher.Factory())
+                }
+                .memoryCache {
+                    MemoryCache.Builder(context.applicationContext)
+                        .maxSizePercent(0.15)
+                        .build()
+                }
+                .build()
+                .also { sharedImageLoader = it }
+        }
+    }
+
+    fun loadGameIcon(activity: FragmentActivity, game: Game, imageView: ImageView) {
+        val imageLoader = getImageLoader(activity)
         val request = ImageRequest.Builder(activity)
             .data(game)
             .target(imageView)

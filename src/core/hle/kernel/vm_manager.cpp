@@ -54,8 +54,12 @@ void VirtualMemoryArea::serialize(Archive& ar, const unsigned int) {
 SERIALIZE_IMPL(VirtualMemoryArea)
 
 VMManager::VMManager(Memory::MemorySystem& memory, Kernel::Process& proc)
-    : page_table(std::make_shared<Memory::PageTable>()), memory(memory), process(proc) {
-    Reset();
+    : page_table(memory.IsRunAheadCheckpointMode() ? nullptr
+                                                   : std::make_shared<Memory::PageTable>()),
+      memory(memory), process(proc) {
+    if (!memory.IsRunAheadCheckpointMode()) {
+        Reset();
+    }
 }
 
 VMManager::~VMManager() = default;
@@ -370,6 +374,9 @@ VMManager::VMAIter VMManager::MergeAdjacent(VMAIter iter) {
 }
 
 void VMManager::UpdatePageTableForVMA(const VirtualMemoryArea& vma) {
+    if (Core::System::GetInstance().IsRunAheadSpeculating()) {
+        Core::System::GetInstance().NoteRunAheadVmaMutation();
+    }
     switch (vma.type) {
     case VMAType::Free:
         memory.UnmapRegion(*page_table, vma.base, vma.size);
@@ -405,8 +412,58 @@ ResultVal<std::vector<std::pair<MemoryRef, u32>>> VMManager::GetBackingBlocksFor
     return backing_blocks;
 }
 
+void VMManager::RestoreVMAMapForRunAhead(std::map<VAddr, VirtualMemoryArea>&& checkpoint_vma_map,
+                                         const std::map<VAddr, VirtualMemoryArea>& prev_vma_map) {
+    const auto same_mapping = [](const VirtualMemoryArea& a, const VirtualMemoryArea& b) {
+        return a.base == b.base && a.size == b.size && a.type == b.type &&
+               a.backing_memory.GetPtr() == b.backing_memory.GetPtr();
+    };
+    vma_map = std::move(checkpoint_vma_map);
+    if (!page_table) {
+        return;
+    }
+    // 1. Unmap any backing-memory VMA from the speculative frame that is not identically present
+    //    in the restored checkpoint VMA map.
+    for (const auto& [base, pvma] : prev_vma_map) {
+        if (pvma.type != VMAType::BackingMemory) {
+            continue;
+        }
+        const auto it = vma_map.find(base);
+        if (it != vma_map.end() && same_mapping(it->second, pvma)) {
+            continue;
+        }
+        memory.UnmapRegion(*page_table, pvma.base, pvma.size);
+    }
+    // 2. Map any backing-memory VMA from the restored checkpoint that was removed or altered
+    //    during the speculative frame.
+    for (const auto& [base, cvma] : vma_map) {
+        if (cvma.type != VMAType::BackingMemory) {
+            continue;
+        }
+        const auto it = prev_vma_map.find(base);
+        if (it != prev_vma_map.end() && same_mapping(it->second, cvma)) {
+            continue;
+        }
+        memory.MapMemoryRegion(*page_table, cvma.base, cvma.size, cvma.backing_memory);
+    }
+}
+
 template <class Archive>
 void VMManager::serialize(Archive& ar, const unsigned int) {
+    if (memory.IsRunAheadCheckpointMode()) {
+        // vma_map and page_table are both immutable during speculation (UpdatePageTableForVMA
+        // aborts speculation on any VMA mutation) and preserved in place across rollbacks.
+        u32 pt_idx = 0;
+        if constexpr (Archive::is_saving::value) {
+            pt_idx = memory.GetPreservedPageTableIndex(page_table);
+        }
+        ar & pt_idx;
+        if constexpr (Archive::is_loading::value) {
+            page_table = memory.GetPreservedPageTable(pt_idx);
+            is_locked = true;
+        }
+        return;
+    }
     ar & vma_map;
     ar & page_table;
     if (Archive::is_loading::value) {

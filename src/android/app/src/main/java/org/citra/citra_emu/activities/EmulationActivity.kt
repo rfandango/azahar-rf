@@ -285,6 +285,7 @@ class EmulationActivity : AppCompatActivity() {
     // onWindowFocusChanged to prevent the unwanted status bar state.
     override fun onResume() {
         enableFullscreenImmersive()
+        RefreshRateUtil.reportDisplayRefreshInfo(this)
         if (isEmulationReady) {
             // If emulation is ready then unblock rotation
             isRotationBlocked = false

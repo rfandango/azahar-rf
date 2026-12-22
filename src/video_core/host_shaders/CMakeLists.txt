@@ -11,6 +11,9 @@ set(SHADER_FILES
     format_reinterpreter/vulkan_d24s8_to_rgba8.comp
     format_reinterpreter/vulkan_d24s8_to_rgba8_ms.comp
     format_reinterpreter/vulkan_relayout.comp
+    format_reinterpreter/vulkan_rg8_to_d16.frag
+    format_reinterpreter/vulkan_rgba4_to_rgb5a1.frag
+    format_reinterpreter/vulkan_rgba8_to_d24s8.frag
     texture_filtering/bicubic.frag
     texture_filtering/refine.frag
     texture_filtering/scale_force.frag

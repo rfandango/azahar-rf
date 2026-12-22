@@ -607,6 +607,10 @@ Result AppletManager::CreateHLEApplet(AppletId id, AppletId parent, bool preload
 }
 
 Result AppletManager::PrepareToStartLibraryApplet(AppletId applet_id) {
+    if (system.IsRunAheadSpeculating()) {
+        system.NoteRunAheadSpeculationAbort();
+        return ResultSuccess;
+    }
     // The real APT service returns an error if there's a pending APT parameter when this function
     // is called.
     if (next_parameter) {
@@ -647,6 +651,10 @@ Result AppletManager::PrepareToStartLibraryApplet(AppletId applet_id) {
 }
 
 Result AppletManager::PreloadLibraryApplet(AppletId applet_id) {
+    if (system.IsRunAheadSpeculating()) {
+        system.NoteRunAheadSpeculationAbort();
+        return ResultSuccess;
+    }
     if (GetAppletSlot(AppletSlot::LibraryApplet)->registered) {
         return {ErrorDescription::AlreadyExists, ErrorModule::Applet, ErrorSummary::InvalidState,
                 ErrorLevel::Status};
@@ -685,6 +693,10 @@ Result AppletManager::FinishPreloadingLibraryApplet(AppletId applet_id) {
 
 Result AppletManager::StartLibraryApplet(AppletId applet_id, std::shared_ptr<Kernel::Object> object,
                                          const std::vector<u8>& buffer) {
+    if (system.IsRunAheadSpeculating()) {
+        system.NoteRunAheadSpeculationAbort();
+        return ResultSuccess;
+    }
     active_slot = AppletSlot::LibraryApplet;
 
     auto send_res = SendParameter({
@@ -841,6 +853,10 @@ Result AppletManager::SendDspWakeUp(AppletId from_applet_id,
 }
 
 Result AppletManager::PrepareToStartSystemApplet(AppletId applet_id) {
+    if (system.IsRunAheadSpeculating()) {
+        system.NoteRunAheadSpeculationAbort();
+        return ResultSuccess;
+    }
     // The real APT service returns an error if there's a pending APT parameter when this function
     // is called.
     if (next_parameter) {
@@ -854,6 +870,10 @@ Result AppletManager::PrepareToStartSystemApplet(AppletId applet_id) {
 
 Result AppletManager::StartSystemApplet(AppletId applet_id, std::shared_ptr<Kernel::Object> object,
                                         const std::vector<u8>& buffer) {
+    if (system.IsRunAheadSpeculating()) {
+        system.NoteRunAheadSpeculationAbort();
+        return ResultSuccess;
+    }
     auto source_applet_id = AppletId::Application;
     if (last_system_launcher_slot != AppletSlot::Error) {
         const auto launcher_slot_data = GetAppletSlot(last_system_launcher_slot);
@@ -996,6 +1016,10 @@ Result AppletManager::PrepareToJumpToHomeMenu() {
 
 Result AppletManager::JumpToHomeMenu(std::shared_ptr<Kernel::Object> object,
                                      const std::vector<u8>& buffer) {
+    if (system.IsRunAheadSpeculating()) {
+        system.NoteRunAheadSpeculationAbort();
+        return ResultSuccess;
+    }
     if (last_jump_to_home_slot != AppletSlot::Error) {
         auto slot_data = GetAppletSlot(last_jump_to_home_slot);
         if (slot_data->applet_id != AppletId::None) {
@@ -1404,6 +1428,10 @@ Result AppletManager::DoApplicationJump(const DeliverArg& arg) {
 }
 
 Result AppletManager::PrepareToStartApplication(u64 title_id, FS::MediaType media_type) {
+    if (system.IsRunAheadSpeculating()) {
+        system.NoteRunAheadSpeculationAbort();
+        return ResultSuccess;
+    }
     if (active_slot == AppletSlot::Error ||
         GetAppletSlot(active_slot)->attributes.applet_pos != AppletPos::System) {
         return {ErrCodes::InvalidAppletSlot, ErrorModule::Applet, ErrorSummary::InvalidState,
@@ -1488,6 +1516,10 @@ Result AppletManager::PrepareToStartApplication(u64 title_id, FS::MediaType medi
 
 Result AppletManager::StartApplication(const std::vector<u8>& parameter,
                                        const std::vector<u8>& hmac, bool paused) {
+    if (system.IsRunAheadSpeculating()) {
+        system.NoteRunAheadSpeculationAbort();
+        return ResultSuccess;
+    }
     // The delivery argument is always unconditionally set.
     deliver_arg.emplace(DeliverArg{parameter, hmac});
 
@@ -1678,6 +1710,9 @@ static void CaptureFrameBuffer(Core::System& system, u32 capture_offset, std::sp
 }
 
 void AppletManager::CaptureFrameBuffers() {
+    if (framebuffer_backup.size() != FRAMEBUFFER_BACKUP_SIZE) {
+        framebuffer_backup.resize(FRAMEBUFFER_BACKUP_SIZE);
+    }
     CaptureFrameBuffer(system, capture_info_suspended_app->bottom_screen_left_offset,
                        framebuffer_backup, GSP::FRAMEBUFFER_SAVE_AREA_BOTTOM,
                        GSP::BOTTOM_FRAMEBUFFER_HEIGHT,
@@ -1694,6 +1729,9 @@ void AppletManager::CaptureFrameBuffers() {
 }
 
 void AppletManager::TransferCapturedFramebuffers() {
+    if (framebuffer_backup.size() != FRAMEBUFFER_BACKUP_SIZE) {
+        framebuffer_backup.resize(FRAMEBUFFER_BACKUP_SIZE);
+    }
     constexpr u32 VRAM_TRANSFER_OFFSET = 0x500000;
 
     const VAddr dst_vaddr = Memory::VRAM_VADDR + VRAM_TRANSFER_OFFSET;
@@ -1796,8 +1834,10 @@ AppletManager::AppletManager(Core::System& system) : system(system) {
 }
 
 AppletManager::~AppletManager() {
-    system.CoreTiming().RemoveEvent(hle_applet_update_event);
-    system.CoreTiming().RemoveEvent(button_update_event);
+    if (!system.Memory().IsRunAheadCheckpointMode()) {
+        system.CoreTiming().RemoveEvent(hle_applet_update_event);
+        system.CoreTiming().RemoveEvent(button_update_event);
+    }
 }
 
 void AppletManager::ReloadInputDevices() {

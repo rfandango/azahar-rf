@@ -637,6 +637,12 @@ bool RasterizerOpenGL::Draw(bool accelerate, bool is_indexed) {
     SyncAndUploadLUTsLF();
 
     // Sync the uniform data
+    const f32 flat_snap = Pica::WideScreenPolicy::FlatSnapHalfHeight(
+        pica.GetWideScales(), static_cast<f32>(viewport.y), static_cast<f32>(viewport.height));
+    if (vs_data.wide.w != flat_snap) {
+        vs_data.wide.w = flat_snap;
+        vs_data_dirty = true;
+    }
     UploadUniforms(accelerate);
 
     // Draw the vertex batch

@@ -6,8 +6,12 @@
 
 #include <array>
 #include <bitset>
+#include <sstream>
 #include <string>
+#include <boost/archive/binary_iarchive.hpp>
+#include <boost/archive/binary_oarchive.hpp>
 #include "common/file_util.h"
+#include "common/thread_queue_list.h"
 #include "core/core.h"
 #include "core/core_timing.h"
 
@@ -231,6 +235,92 @@ TEST_CASE("ClockGovernorPolicy: N3DS throttle, O3DS burst immunity, floor, and s
     const double kept = policy.StepVBlank(2.5, 3.0, 16667, T::NOT_A_MEASURE_US + 1, 1000, 1.0,
                                           false, 1, [](std::size_t, u64&, u64&) {});
     CHECK(kept == 2.5);
+}
+
+TEST_CASE("CoreTiming: AdvanceFast and FireDueEvents match Advance", "[core]") {
+    Core::Timing timing(2, 100);
+    int fired = 0;
+    s64 last_late = -1;
+    Core::TimingEventType* cb = timing.RegisterEvent(
+        "fast_cb", [&](std::uintptr_t, s64 cycles_late) {
+            ++fired;
+            last_late = cycles_late;
+        });
+
+    auto timer0 = timing.GetTimer(0);
+    timer0->Advance();
+    timer0->SetNextSlice(1000);
+    timing.ScheduleEvent(500, cb, 0, 0);
+
+    // Advance partway: no event due yet.
+    timer0->AddTicks(300);
+    REQUIRE_FALSE(timer0->AdvanceFast());
+    REQUIRE(fired == 0);
+
+    // Idle through the rest of the 200-tick window to reach the event.
+    timer0->SetNextSlice(200);
+    timer0->Idle();
+    REQUIRE(timer0->GetIdleTicks() == 200);
+    REQUIRE(timer0->AdvanceFast());
+    REQUIRE(timer0->GetIdleTicks() == 0);
+    REQUIRE(fired == 0);
+    timer0->FireDueEvents();
+    REQUIRE(fired == 1);
+    REQUIRE(last_late == 0);
+}
+
+TEST_CASE("ThreadQueueList: bitmask priority operations and serialization round-trip", "[core]") {
+    Common::ThreadQueueList<int, 64> q;
+    REQUIRE(q.empty());
+    REQUIRE(q.get_first() == 0);
+    REQUIRE(q.pop_first().second == 0);
+    REQUIRE(q.pop_first_better(0).second == 0);
+    REQUIRE(q.pop_first_better(63).second == 0);
+
+    q.prepare(63);
+    q.push_back(63, 100);
+    q.prepare(0);
+    q.push_back(0, 1);
+    q.prepare(24);
+    q.push_back(24, 24);
+    q.push_front(24, 23);
+
+    REQUIRE_FALSE(q.empty());
+    REQUIRE(q.get_first() == 1);
+    // Nothing is strictly better than priority 0.
+    REQUIRE(q.pop_first_better(0).second == 0);
+    // Priority 0 is better than priority 1.
+    auto [p0, v0] = q.pop_first_better(1);
+    REQUIRE(p0 == 0);
+    REQUIRE(v0 == 1);
+    REQUIRE(q.get_first() == 23);
+
+    // Move item from 63 to 10, then round-trip through Boost serialization.
+    q.move(100, 63, 10);
+    REQUIRE(q.get_first() == 100);
+
+    std::stringstream ss;
+    {
+        boost::archive::binary_oarchive oa(ss);
+        oa << q;
+    }
+    Common::ThreadQueueList<int, 64> loaded;
+    {
+        boost::archive::binary_iarchive ia(ss);
+        ia >> loaded;
+    }
+    REQUIRE_FALSE(loaded.empty());
+    REQUIRE(loaded.get_first() == 100);
+    REQUIRE(loaded.pop_first_better(24) == std::pair<unsigned int, int>{10u, 100});
+    REQUIRE(loaded.pop_first() == std::pair<unsigned int, int>{24u, 23});
+    REQUIRE(loaded.pop_first() == std::pair<unsigned int, int>{24u, 24});
+    REQUIRE(loaded.empty());
+    REQUIRE(loaded.get_first() == 0);
+
+    q.remove(10, 100);
+    q.remove(24, 23);
+    q.remove(24, 24);
+    REQUIRE(q.empty());
 }
 
 // TODO: Add tests for multiple timers

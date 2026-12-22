@@ -1072,11 +1072,18 @@ vk::UniqueRenderPass RenderManager::CreateRenderPassMSAA(
     bool use_depth = false;
     vk::AttachmentReference2 depth_attachment_ref{};
 
+    // When sample_count > 1, the 1x attachments below are resolve-only targets written at
+    // endRenderPass and never read by the subpass. Using eDontCare avoids loading full-screen
+    // 1x color/depth buffers into tile memory on TBDR GPUs (e.g. Adreno) every MSAA renderpass,
+    // while the multisampled attachments themselves preserve load_op (eLoad/eClear).
+    const vk::AttachmentLoadOp resolve_load_op =
+        (sample_count > vk::SampleCountFlagBits::e1) ? vk::AttachmentLoadOp::eDontCare : load_op;
+
     if (color != vk::Format::eUndefined) {
         attachments.emplace_back(vk::AttachmentDescription2{
             .format = color,
             .samples = vk::SampleCountFlagBits::e1,
-            .loadOp = load_op,
+            .loadOp = resolve_load_op,
             .storeOp = vk::AttachmentStoreOp::eStore,
             .stencilLoadOp = vk::AttachmentLoadOp::eDontCare,
             .stencilStoreOp = vk::AttachmentStoreOp::eDontCare,
@@ -1097,9 +1104,9 @@ vk::UniqueRenderPass RenderManager::CreateRenderPassMSAA(
         attachments.emplace_back(vk::AttachmentDescription2{
             .format = depth,
             .samples = vk::SampleCountFlagBits::e1,
-            .loadOp = load_op,
+            .loadOp = resolve_load_op,
             .storeOp = vk::AttachmentStoreOp::eStore,
-            .stencilLoadOp = load_op,
+            .stencilLoadOp = resolve_load_op,
             .stencilStoreOp = vk::AttachmentStoreOp::eStore,
             .initialLayout = vk::ImageLayout::eGeneral,
             .finalLayout = vk::ImageLayout::eGeneral,

@@ -28,6 +28,7 @@
 #include "core/hle/service/plgldr/plgldr.h"
 #include "core/loader/loader.h"
 #include "core/memory.h"
+#include "core/run_ahead_checkpoint_context.h"
 
 SERIALIZE_EXPORT_IMPL(Kernel::AddressMapping)
 SERIALIZE_EXPORT_IMPL(Kernel::Process)
@@ -86,7 +87,9 @@ CodeSet::~CodeSet() {}
 template <class Archive>
 void CodeSet::serialize(Archive& ar, const unsigned int) {
     ar& boost::serialization::base_object<Object>(*this);
-    ar & memory;
+    if (!Core::RunAheadCheckpointContext::IsActive()) {
+        ar & memory;
+    }
     ar & segments;
     ar & entrypoint;
     ar & name;
@@ -334,6 +337,8 @@ Result Process::HeapAllocate(VAddr* out_addr, VAddr target, u32 size, VMAPermiss
                   interval.upper());
         kernel.memory.InvalidatePhysicalRegion(Memory::FCRAM_PADDR + interval.lower(),
                                                interval_size);
+        kernel.memory.RecordRunAheadWritePtr(kernel.memory.GetFCRAMPointer(interval.lower()),
+                                             interval_size);
         std::fill(kernel.memory.GetFCRAMPointer(interval.lower()),
                   kernel.memory.GetFCRAMPointer(interval.upper()), 0);
         auto vma = vm_manager.MapBackingMemory(interval_target,
@@ -689,9 +694,16 @@ void Process::FreeAllMemory() {
 
 Kernel::Process::Process(KernelSystem& kernel)
     : Object(kernel), handle_table(kernel), vm_manager(kernel.memory, *this), kernel(kernel) {
-    kernel.memory.RegisterPageTable(vm_manager.page_table);
+    if (!kernel.memory.IsRunAheadCheckpointMode()) {
+        kernel.memory.RegisterPageTable(vm_manager.page_table);
+    }
 }
 Kernel::Process::~Process() {
+    if (kernel.memory.IsRunAheadCheckpointMode()) {
+        handle_table.Clear();
+        return;
+    }
+
     LOG_INFO(Kernel, "Cleaning up process {}", process_id);
 
     // Release all objects this process owns first so that their potential destructor can do clean

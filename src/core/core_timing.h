@@ -134,6 +134,9 @@ constexpr u64 cyclesToMs(s64 cycles) {
 
 namespace Core {
 
+class RunAheadReader;
+class RunAheadWriter;
+
 using TimedCallback = std::function<void(std::uintptr_t user_data, int cycles_late)>;
 
 struct TimingEventType {
@@ -198,6 +201,14 @@ public:
         s64 GetNextEventTime() const;
 
         void Advance();
+
+        /// Commits executed ticks and drains cross-thread events without invoking callbacks.
+        /// Returns true if at least one event in the queue is now due and FireDueEvents() must be
+        /// called with this core set as the running CPU.
+        bool AdvanceFast();
+
+        /// Invokes all due event callbacks after AdvanceFast() returned true.
+        void FireDueEvents();
 
         void SetNextSlice(s64 max_slice_length = MAX_SLICE_LENGTH);
 
@@ -277,7 +288,10 @@ public:
 
     /// Resets timers, event registry, and clock governor in place (for reusing Timing across
     /// save-state loads without invalidating references held by kept-alive GPU/DSP subsystems).
-    void Reset(std::size_t num_cores, u32 cpu_clock_percentage, s64 override_base_ticks = -1);
+    /// When `keep_event_types` is true (Run-Ahead in-place rollback), preserves registered
+    /// TimingEventType pointers held by kept-alive Kernel/ThreadManager/idle service instances.
+    void Reset(std::size_t num_cores, u32 cpu_clock_percentage, s64 override_base_ticks = -1,
+               bool keep_event_types = false);
 
     /**
      * Returns the event_type identifier. if name is not unique, it will assert.
@@ -349,6 +363,11 @@ public:
     void UnlockEventQueue() {
         event_queue_locked = false;
     }
+
+    /// Flat binary Run-Ahead checkpoint save/restore (reuses live Timer objects & TimingEventType*
+    /// pointers in place without Boost.Serialization or event-name string allocations).
+    void SaveRunAheadState(RunAheadWriter& w);
+    bool LoadRunAheadState(RunAheadReader& r);
 
     /// Generates a random tick count to seed the system tick timer with.
     static s64 GenerateBaseTicks();

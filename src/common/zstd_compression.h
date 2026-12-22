@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <span>
 #include <streambuf>
@@ -76,6 +77,38 @@ public:
 protected:
     int_type underflow() override;
     std::streamsize xsgetn(char* dst, std::streamsize count) override;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+};
+
+/**
+ * Streaming Zstandard std::streambuf for zero-copy sequential serialization (e.g. save states).
+ * Compresses everything written through it and forwards the compressed bytes to a sink in
+ * bounded chunks, so the full uncompressed state is never held in memory. Pairs with
+ * ZstdIStreamBuf(reader) for a streaming round-trip. The frame uses the same parameters as
+ * CompressDataZSTDDefault (default level, content checksum), and Complete() must be called
+ * before destruction to write the end-of-frame trailer.
+ */
+class ZstdOStreamBuf final : public std::streambuf {
+public:
+    /// The sink returns the number of bytes accepted, or std::numeric_limits<std::size_t>::max()
+    /// on failure. Anything short of the full chunk is treated as a failure.
+    explicit ZstdOStreamBuf(std::function<std::size_t(const u8*, std::size_t)> writer);
+    ~ZstdOStreamBuf() override;
+
+    ZstdOStreamBuf(const ZstdOStreamBuf&) = delete;
+    ZstdOStreamBuf& operator=(const ZstdOStreamBuf&) = delete;
+
+    /// Ends the frame, flushing all buffered data and the checksummed trailer through the sink.
+    /// Returns false if the sink or the compressor failed; throws nothing itself.
+    bool Complete();
+
+protected:
+    int_type overflow(int_type ch) override;
+    std::streamsize xsputn(const char* src, std::streamsize count) override;
+    int sync() override;
 
 private:
     struct Impl;

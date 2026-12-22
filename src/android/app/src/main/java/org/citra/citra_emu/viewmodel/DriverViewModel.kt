@@ -96,53 +96,60 @@ class DriverViewModel : ViewModel() {
     }
 
     fun onCloseDriverManager() {
-        _isDeletingDrivers.value = true
-        viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                for (driverUri in driversToDelete) {
-                    val driver = driverUri.asDocumentFile() ?: continue
-                    if (driver.exists()) {
-                        driver.delete()
-                    }
-                }
-                driversToDelete.clear()
-                _isDeletingDrivers.value = false
-            }
-        }
+        val pendingDeletes = driversToDelete.toList()
+        driversToDelete.clear()
+        val driver = driverList.value.getOrNull(selectedDriver)
+        val shouldInstall = driver != null && !GpuDriverHelper.isCurrentDriver(driver)
 
-        val driver = driverList.value.getOrNull(selectedDriver) ?: return
-        if (GpuDriverHelper.isCurrentDriver(driver)) {
+        if (pendingDeletes.isEmpty() && !shouldInstall) {
             return
         }
 
-        _isDriverReady.value = false
+        if (pendingDeletes.isNotEmpty()) {
+            _isDeletingDrivers.value = true
+        }
+        if (shouldInstall) {
+            _isDriverReady.value = false
+        }
+
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
-                if (driver.first == GpuDriverHelper.SYSTEM_DRIVER) {
-                    GpuDriverHelper.installSystemDriver()
-                    setDriverReady()
-                    return@withContext
+                if (pendingDeletes.isNotEmpty()) {
+                    try {
+                        for (driverUri in pendingDeletes) {
+                            val toDelete = driverUri.asDocumentFile() ?: continue
+                            if (toDelete.exists()) {
+                                toDelete.delete()
+                            }
+                        }
+                    } finally {
+                        _isDeletingDrivers.value = false
+                    }
                 }
-                if (driver.first == GpuDriverHelper.BUILT_IN_DRIVER) {
-                    GpuDriverHelper.installBuiltInDriver()
-                    setDriverReady()
+
+                if (!shouldInstall || driver == null) {
                     return@withContext
                 }
 
-                val driverToInstall = driver.first.asDocumentFile()
-                if (driverToInstall == null) {
-                    GpuDriverHelper.installDefaultDriver()
-                    return@withContext
-                }
-
-                if (driverToInstall.exists()) {
-                    if (!GpuDriverHelper.installCustomDriverPartial(driverToInstall.uri)) {
+                try {
+                    if (driver.first == GpuDriverHelper.SYSTEM_DRIVER) {
+                        GpuDriverHelper.installSystemDriver()
                         return@withContext
                     }
-                } else {
-                    GpuDriverHelper.installDefaultDriver()
+                    if (driver.first == GpuDriverHelper.BUILT_IN_DRIVER) {
+                        GpuDriverHelper.installBuiltInDriver()
+                        return@withContext
+                    }
+
+                    val driverToInstall = driver.first.asDocumentFile()
+                    if (driverToInstall != null && driverToInstall.exists()) {
+                        GpuDriverHelper.installCustomDriverPartial(driverToInstall.uri)
+                    } else {
+                        GpuDriverHelper.installDefaultDriver()
+                    }
+                } finally {
+                    setDriverReady()
                 }
-                setDriverReady()
             }
         }
     }

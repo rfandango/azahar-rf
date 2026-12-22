@@ -6,12 +6,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 #include <boost/container/small_vector.hpp>
 #include <boost/container/static_vector.hpp>
 #include "common/common_types.h"
+#include "video_core/heuristics/run_ahead_gpu_skip_policy.h"
 #include "video_core/liveness/column_use.h"
 #include "video_core/liveness/frame_graph.h"
 #include "video_core/liveness/memory_ranges.h"
@@ -102,15 +104,16 @@ public:
 
     /// Called for each draw. Returns false for the ones to leave out, which are none if the
     /// draw cannot be left out any more.
-    /// overwrites_colour, overwrites_depth: the draw writes every pixel of the rows it is
-    /// confined to anew, the colour or depth and stencil of it, whatever those held: its
-    /// triangles cover its viewport, the viewport is as wide as the target (for the colour, as
-    /// what is in use of it), and no test or
-    /// blending lets through what was there (a clear done by drawing, also one that tests
-    /// nothing but still writes depth, which replaces_target does not take in).
+    /// overwrites_colour, overwrites_depth, overwrites_stencil: the draw writes every pixel of
+    /// the rows it is confined to anew for colour, depth values, or stencil values respectively,
+    /// whatever those held: its triangles cover its viewport, the viewport is as wide as the
+    /// target (for the colour, as what is in use of it), and no test or blending lets through
+    /// what was there (a clear done by drawing, also a backdrop that writes depth with the test
+    /// at always without touching stencil).
     bool ShouldAllowDraw(const Pica::RegsInternal& regs, bool replaces_target,
                          bool may_leave_out = true, const DrawTextureRows* texture_rows = nullptr,
-                         bool overwrites_colour = false, bool overwrites_depth = false);
+                         bool overwrites_colour = false, bool overwrites_depth = false,
+                         bool overwrites_stencil = false);
 
     /// Called for each texture copy and display transfer. Returns false for the ones to leave
     /// out; the game is told they are done as usual.
@@ -124,6 +127,22 @@ public:
 
     /// Called for each VBlank, before the screens are put together
     void NoteDisplay();
+
+    /// Called for each suppressed Run-Ahead VBlank (no ComposeFrame / presentation occurs).
+    void NoteSuppressedVBlank();
+
+    /// Sets whether GPU commands currently being decoded belong to a suppressed Run-Ahead frame.
+    void SetRunAheadSuppressed(bool suppressed) noexcept;
+
+    /// Resets learned Run-Ahead replay skip state (title switch or non-Run-Ahead state load).
+    void ResetRunAheadSkip();
+
+    /// Lock-free query for the emulation thread: true when suppressed-frame GPU skipping is
+    /// actively omitting display-only draws with zero distrust, allowing `GPU::Submit` to skip
+    /// expensive `TakeCalledLists` scanning/copying on `run_ahead_suppressed` command lists.
+    [[nodiscard]] bool ShouldSkipSuppressedHandover() const noexcept {
+        return skip_suppressed_handover.load(std::memory_order_acquire);
+    }
 
     /// Called when the game swaps the buffers of the top screen
     void EndFrame();
@@ -161,13 +180,16 @@ private:
         bool valid{};
         bool carried_out{};
         bool kept_for_later{};
+        bool run_ahead_suppressed{};
+        bool skipped_for_replay{};
     };
 
     void UpdateActive();
     void Forget();
     static DrawSignature SignatureOf(const Pica::RegsInternal& regs, bool replaces_target,
                                      bool may_leave_out, bool overwrites_colour,
-                                     bool overwrites_depth, bool by_rows);
+                                     bool overwrites_depth, bool overwrites_stencil,
+                                     bool by_rows);
     /// Enters memory the GPU writes
     void NoteWritten(const MemoryRange& range);
     /// Whether the GPU wrote anything in the 64 KiB pieces of memory the range touches (two
@@ -198,6 +220,8 @@ private:
     void BeginStretch(u64 base);
     void GuestRead(const MemoryRange& range);
     void Mispredicted(const char* reader, const MemoryRange& range);
+    void NoteReplayMispredicted(const char* reader, const MemoryRange& range);
+    void UpdateReplayStaleOnCarryOut(const Step& step);
     void LookAtLastFrames();
     const Step& StepAt(std::size_t index) const {
         return index < previous.size() ? previous[index] : current[index - previous.size()];
@@ -211,14 +235,6 @@ private:
     bool explained = false;
     /// Whether the log was told of a draw that takes rows of a texture from past its edge
     bool past_edge_told = false;
-    /// Whether the game drew with the stencil test on lately (see OnDraw)
-    bool StencilInUse() const {
-        return stencil_seen && frame - stencil_last_frame <= STENCIL_FORGOTTEN_AFTER;
-    }
-    /// Frames without stencil-test draws before forgetting that the game uses stencil (10s @ 60fps).
-    static constexpr u32 STENCIL_FORGOTTEN_AFTER = 600;
-    bool stencil_seen = false;
-    u32 stencil_last_frame = 0;
     /// Colour-buffer column-usage and shared-depth trackers (liveness/column_use.h).
     ColumnUseTracker column_use_tracker;
     DepthUseTracker depth_use_tracker;
@@ -228,6 +244,8 @@ private:
     void NoteWholeWrite(const MemoryRange& range, PAddr but = 0);
     /// Whether the viewport of a draw is as wide as what is in use of its colour buffer
     bool ViewportSpansColumnsInUse(const Pica::RegsInternal& regs) const;
+    /// Whether the viewport of a draw is as wide as what is in use of its depth buffer
+    bool DepthViewportSpansColumnsInUse(const Pica::RegsInternal& regs) const;
     /// Notes which buffers the draw is made with, and tells whether its depth buffer has been
     /// drawn with more than one colour buffer lately (see OnDraw)
     bool NoteDepthUse(const Pica::RegsInternal& regs);
@@ -239,6 +257,10 @@ private:
     GPU& gpu;
     bool allowed = true;
     bool active = false;
+    bool right_eye_active = false;
+    bool run_ahead_active = false;
+    bool run_ahead_suppressed = false;
+    bool swapped_top_this_vblank = false;
 
     /// Counts frames, for ageing
     u32 frame = 0;
@@ -255,6 +277,8 @@ private:
     LivenessGraphSolver solver;
     /// Isolated verdict streak, distrust backoff, and hysteresis policy (liveness/trust_policy.h).
     LivenessTrustPolicy trust_policy;
+    /// Isolated Run-Ahead suppressed-frame GPU skip policy (heuristics/run_ahead_gpu_skip_policy.h).
+    RunAheadGpuSkipPolicy run_ahead_skip_policy;
 
     /// The last copy, transfer or fill, which the draws after it go with
     u64 anchor = 0;
@@ -308,6 +332,14 @@ private:
     /// result to be there already (OnDone)
     MemoryRanges stale_before;
     bool just_left_out = false;
+    /// Separate stale-memory watch for work skipped on suppressed Run-Ahead frames so replay
+    /// mispredictions only distrust RunAheadGpuSkipPolicy without penalizing right-eye skipping.
+    MemoryRanges replay_stale;
+    MemoryRanges replay_stale_before;
+    bool just_left_out_replay = false;
+    /// Published from the decoder thread whenever RunAheadGpuSkipPolicy's handover eligibility
+    /// changes so `GPU::Submit` on the emulation thread can read it lock-free.
+    std::atomic<bool> skip_suppressed_handover{false};
 #ifdef CITRA_ENABLE_TRACE_MARKERS
     /// For the log of builds that say more: the steps left out since the last wrong guess, one
     /// of each kind, so that a wrong guess can say which of them wrote what was then read

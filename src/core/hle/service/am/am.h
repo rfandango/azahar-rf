@@ -133,14 +133,18 @@ public:
     NCCHCryptoFile(const std::string& out_file, bool encrypted_content);
 
     void Write(const u8* buffer, std::size_t length);
-    bool IsError() {
+    bool IsError() const {
         return is_error;
+    }
+    bool IsEncryptedError() const {
+        return is_encrypted_error;
     }
 
 private:
     friend class CIAFile;
     std::unique_ptr<FileUtil::IOFileBase> file;
     bool is_error = false;
+    bool is_encrypted_error = false;
     bool is_not_ncch = false;
     bool decryption_authorized = false;
 
@@ -575,6 +579,7 @@ Result UninstallProgram(const FS::MediaType media_type, const u64 title_id);
 class Module final {
 public:
     explicit Module(Core::System& system);
+    Module(Core::System& system, Service::DeserializeTag);
     ~Module();
 
     class Interface : public ServiceFramework<Interface> {
@@ -584,6 +589,20 @@ public:
 
         std::shared_ptr<Module> GetModule() const {
             return am;
+        }
+
+        bool NeedsRunAheadHostTransfer() const override {
+            return true;
+        }
+        const void* GetRunAheadModuleKey() const override {
+            return am.get();
+        }
+        void TransferHostStateFrom(Kernel::SessionRequestHandler& prev) override {
+            if (am) {
+                if (auto prev_mod = static_cast<Interface&>(prev).am; prev_mod && prev_mod != am) {
+                    am->CopyTitleCachesFrom(*prev_mod);
+                }
+            }
         }
 
         void UseArticClient(std::shared_ptr<Network::ArticBase::Client>& client) {
@@ -1244,6 +1263,9 @@ public:
     }
 
     std::unique_ptr<BundleCIAHandler>& GetBundleCIAHandler() {
+        if (!bundle_cia_handler) {
+            bundle_cia_handler = std::make_unique<BundleCIAHandler>();
+        }
         return bundle_cia_handler;
     }
 
@@ -1251,6 +1273,10 @@ public:
      * Scans all storage mediums for titles for listing.
      */
     void ScanForAllTitles();
+
+    /// Transfers cached title/ticket lists and bundle handler from a previous AM instance so
+    /// Run-Ahead rollbacks do not re-scan host storage or spawn background scan threads.
+    void CopyTitleCachesFrom(Module& other);
 
 private:
     void ScanForTickets();

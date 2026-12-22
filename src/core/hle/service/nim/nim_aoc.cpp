@@ -10,7 +10,7 @@ SERIALIZE_EXPORT_IMPL(Service::NIM::NIM_AOC)
 namespace Service::NIM {
 
 NIM_AOC::NIM_AOC() : ServiceFramework("nim:aoc", 2) {
-    const FunctionInfo functions[] = {
+    static constexpr FunctionInfo functions[] = {
         // clang-format off
         {0x0003, nullptr, "SetApplicationId"},
         {0x0004, nullptr, "SetTin"},

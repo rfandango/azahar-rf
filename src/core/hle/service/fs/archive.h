@@ -16,6 +16,7 @@
 #include "core/hle/result.h"
 #include "core/hle/service/fs/directory.h"
 #include "core/hle/service/fs/file.h"
+#include "core/run_ahead_checkpoint_context.h"
 #include "network/artic_base/artic_base_client.h"
 
 /// The unique system identifier hash, also known as ID0
@@ -302,6 +303,9 @@ public:
     /// Registers a new NCCH file with the SelfNCCH archive factory
     void RegisterSelfNCCH(Loader::AppLoader& app_loader);
 
+    /// Transfers static read-only SelfNCCH icon/logo/banner blobs in O(1) across Run-Ahead rollbacks.
+    void CopySelfNCCHStaticDataFrom(const ArchiveManager& other);
+
     void RegisterArticSaveDataSource(std::shared_ptr<Network::ArticBase::Client>& client);
 
     void RegisterArticExtData(std::shared_ptr<Network::ArticBase::Client>& client);
@@ -345,6 +349,16 @@ private:
 
     template <class Archive>
     void serialize(Archive& ar, const unsigned int) {
+        if (Core::RunAheadCheckpointContext::IsActive()) {
+            // id_code_map and sd_savedata_source are static boot-time factories preserved in place
+            // across Run-Ahead rollbacks; only active archive handles can change during gameplay.
+            if constexpr (Archive::is_loading::value) {
+                handle_map.clear();
+            }
+            ar & handle_map;
+            ar & next_handle;
+            return;
+        }
         ar & id_code_map;
         ar & handle_map;
         ar & next_handle;

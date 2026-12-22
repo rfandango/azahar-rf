@@ -10,7 +10,7 @@ SERIALIZE_EXPORT_IMPL(Service::NIM::NIM_S)
 namespace Service::NIM {
 
 NIM_S::NIM_S() : ServiceFramework("nim:s", 1) {
-    const FunctionInfo functions[] = {
+    static constexpr FunctionInfo functions[] = {
         // clang-format off
         {0x000A, nullptr, "CheckSysupdateAvailableSOAP"},
         {0x0016, nullptr, "ListTitles"},

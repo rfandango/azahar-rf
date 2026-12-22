@@ -17,6 +17,9 @@
 #include "video_core/host_shaders/format_reinterpreter/vulkan_d24s8_to_rgba8_comp.h"
 #include "video_core/host_shaders/format_reinterpreter/vulkan_d24s8_to_rgba8_ms_comp.h"
 #include "video_core/host_shaders/format_reinterpreter/vulkan_relayout_comp.h"
+#include "video_core/host_shaders/format_reinterpreter/vulkan_rg8_to_d16_frag.h"
+#include "video_core/host_shaders/format_reinterpreter/vulkan_rgba4_to_rgb5a1_frag.h"
+#include "video_core/host_shaders/format_reinterpreter/vulkan_rgba8_to_d24s8_frag.h"
 #include "video_core/host_shaders/full_screen_triangle_vert.h"
 #include "video_core/host_shaders/vulkan_blit_depth_stencil_frag.h"
 #include "video_core/host_shaders/vulkan_depth_to_buffer_comp.h"
@@ -457,14 +460,16 @@ BlitHelper::~BlitHelper() {
     device.destroyShaderModule(d16_to_rg8_comp);
     for (const vk::Pipeline pipeline :
          {d24s8_to_rgba8_bytes_pipeline, depth_to_buffer_bytes_pipeline,
-          relayout_depth_bytes_pipeline, depth_blit_bytes_pipeline}) {
+          relayout_depth_bytes_pipeline, depth_blit_bytes_pipeline, rg8_to_d16_pipeline,
+          rgba8_to_d24s8_pipeline}) {
         if (pipeline) {
             device.destroyPipeline(pipeline);
         }
     }
     for (const vk::ShaderModule module :
          {d24s8_to_rgba8_bytes_comp, depth_to_buffer_bytes_comp, relayout_depth_bytes_comp,
-          blit_depth_stencil_bytes_frag}) {
+          blit_depth_stencil_bytes_frag, rg8_to_d16_frag, rgba8_to_d24s8_frag,
+          rgba4_to_rgb5a1_frag}) {
         if (module) {
             device.destroyShaderModule(module);
         }
@@ -770,6 +775,7 @@ bool BlitHelper::ConvertDS24S8ToRGBA8(Surface& source, Surface& dest,
     });
 
     if (multisample) {
+        dest.MarkMsaaDirty();
         // Resolve the destination image if needed
         ResolveTexture(dest);
     }
@@ -855,6 +861,140 @@ bool BlitHelper::ConvertD16ToRG8(Surface& source, Surface& dest,
                                vk::DependencyFlagBits::eByRegion, {}, {}, post_barriers);
     });
     return true;
+}
+
+bool BlitHelper::ReinterpretColorPass(Surface& source, Surface& dest,
+                                      const VideoCore::TextureCopy& copy, vk::Pipeline pipeline,
+                                      vk::RenderPass renderpass) {
+    if (source.sample_count > 1 || dest.sample_count > 1 || copy.src_level != 0 ||
+        copy.dst_level != 0 || copy.extent.width == 0 || copy.extent.height == 0) {
+        return false;
+    }
+
+    renderpass_cache.EndRendering();
+
+    scheduler.Record([src_image = source.Image(), src_aspect = source.Aspect(),
+                      src_access = source.AccessFlags(),
+                      src_stages = source.PipelineStageFlags()](vk::CommandBuffer cmdbuf) {
+        const vk::ImageMemoryBarrier barrier{
+            .srcAccessMask = src_access,
+            .dstAccessMask = vk::AccessFlagBits::eShaderRead,
+            .oldLayout = vk::ImageLayout::eGeneral,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = src_image,
+            .subresourceRange{
+                .aspectMask = src_aspect,
+                .baseMipLevel = 0,
+                .levelCount = 1,
+                .baseArrayLayer = 0,
+                .layerCount = 1,
+            },
+        };
+        cmdbuf.pipelineBarrier(src_stages, vk::PipelineStageFlagBits::eFragmentShader,
+                               vk::DependencyFlagBits::eByRegion, {}, {}, barrier);
+    });
+
+    const auto descriptor_set = single_texture_provider.Commit();
+    update_queue.AddImageSampler(descriptor_set, 0, 0, source.ImageView(), nearest_sampler,
+                                 vk::ImageLayout::eGeneral);
+
+    const RenderPass pass{
+        .framebuffer = dest.Framebuffer(),
+        .render_pass = renderpass,
+        .render_area =
+            {
+                .offset = {0, 0},
+                .extent = {dest.GetScaledWidth(), dest.GetScaledHeight()},
+            },
+    };
+    renderpass_cache.BeginRendering(pass);
+
+    const vk::PipelineLayout layout = single_texture_pipeline_layout;
+    scheduler.Record([pipeline, layout, descriptor_set, copy](vk::CommandBuffer cmdbuf) {
+        const FilterPushConstants push_constants{
+            .tex_scale = {static_cast<float>(copy.extent.width),
+                          static_cast<float>(copy.extent.height)},
+            .tex_offset = {static_cast<float>(copy.src_offset.x),
+                           static_cast<float>(copy.src_offset.y)},
+            .res_scale = 1.0f,
+        };
+        const vk::Viewport viewport{
+            .x = static_cast<float>(copy.dst_offset.x),
+            .y = static_cast<float>(copy.dst_offset.y),
+            .width = static_cast<float>(copy.extent.width),
+            .height = static_cast<float>(copy.extent.height),
+            .minDepth = 0.0f,
+            .maxDepth = 1.0f,
+        };
+        const vk::Rect2D scissor{
+            .offset = {static_cast<s32>(copy.dst_offset.x), static_cast<s32>(copy.dst_offset.y)},
+            .extent = {copy.extent.width, copy.extent.height},
+        };
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline);
+        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout, 0, descriptor_set, {});
+        cmdbuf.pushConstants(layout, FILTER_PUSH_CONSTANT_RANGE.stageFlags,
+                             FILTER_PUSH_CONSTANT_RANGE.offset, FILTER_PUSH_CONSTANT_RANGE.size,
+                             &push_constants);
+        cmdbuf.setViewport(0, viewport);
+        cmdbuf.setScissor(0, scissor);
+        cmdbuf.draw(3, 1, 0, 0);
+    });
+    renderpass_cache.EndRendering();
+    scheduler.MakeDirty(StateFlags::Pipeline);
+    return true;
+}
+
+bool BlitHelper::ConvertRG8ToD16(Surface& source, Surface& dest,
+                                 const VideoCore::TextureCopy& copy) {
+    if (source.sample_count > 1 || dest.sample_count > 1 || copy.src_level != 0 ||
+        copy.dst_level != 0) {
+        return false;
+    }
+    if (!rg8_to_d16_pipeline) {
+        rg8_to_d16_frag = Compile(HostShaders::VULKAN_RG8_TO_D16_FRAG,
+                                  vk::ShaderStageFlagBits::eFragment, device);
+        rg8_to_d16_pipeline =
+            MakeDepthReinterpretPipeline(rg8_to_d16_frag, PixelFormat::D16, false);
+    }
+    const auto renderpass =
+        renderpass_cache.GetRenderpass(PixelFormat::Invalid, PixelFormat::D16, false);
+    return ReinterpretColorPass(source, dest, copy, rg8_to_d16_pipeline, renderpass);
+}
+
+bool BlitHelper::ConvertRGBA8ToDS24S8(Surface& source, Surface& dest,
+                                      const VideoCore::TextureCopy& copy) {
+    if (!instance.IsShaderStencilExportSupported() || source.sample_count > 1 ||
+        dest.sample_count > 1 || copy.src_level != 0 || copy.dst_level != 0) {
+        return false;
+    }
+    if (!rgba8_to_d24s8_pipeline) {
+        rgba8_to_d24s8_frag = Compile(HostShaders::VULKAN_RGBA8_TO_D24S8_FRAG,
+                                      vk::ShaderStageFlagBits::eFragment, device);
+        rgba8_to_d24s8_pipeline =
+            MakeDepthReinterpretPipeline(rgba8_to_d24s8_frag, PixelFormat::D24S8, true);
+    }
+    const auto renderpass =
+        renderpass_cache.GetRenderpass(PixelFormat::Invalid, PixelFormat::D24S8, false);
+    return ReinterpretColorPass(source, dest, copy, rgba8_to_d24s8_pipeline, renderpass);
+}
+
+bool BlitHelper::ConvertRGBA4ToRGB5A1(Surface& source, Surface& dest,
+                                      const VideoCore::TextureCopy& copy) {
+    if (source.sample_count > 1 || dest.sample_count > 1 || copy.src_level != 0 ||
+        copy.dst_level != 0) {
+        return false;
+    }
+    if (!rgba4_to_rgb5a1_frag) {
+        rgba4_to_rgb5a1_frag = Compile(HostShaders::VULKAN_RGBA4_TO_RGB5A1_FRAG,
+                                       vk::ShaderStageFlagBits::eFragment, device);
+    }
+    const auto pipeline = MakeFilterPipeline(rgba4_to_rgb5a1_frag, single_texture_pipeline_layout,
+                                             PixelFormat::RGB5A1);
+    const auto renderpass =
+        renderpass_cache.GetRenderpass(PixelFormat::RGB5A1, PixelFormat::Invalid, false);
+    return ReinterpretColorPass(source, dest, copy, pipeline, renderpass);
 }
 
 bool BlitHelper::Relayout(Surface& source, Surface& dest,
@@ -1051,6 +1191,10 @@ bool BlitHelper::DepthToBuffer(Surface& source, vk::Buffer buffer,
 }
 
 void BlitHelper::ResolveTexture(Surface& surface) {
+    surface.ClearMsaaDirty();
+    if (surface.Aspect() != vk::ImageAspectFlagBits::eColor) {
+        return;
+    }
 
     scheduler.Record([width = surface.GetScaledWidth(), height = surface.GetScaledHeight(),
                       aspect = surface.Aspect(), access_flags = surface.AccessFlags(),
@@ -1183,6 +1327,63 @@ vk::Pipeline BlitHelper::MakeDepthStencilBlitPipeline(vk::ShaderModule fragment_
         return result.value;
     } else {
         LOG_CRITICAL(Render_Vulkan, "Depth stencil blit pipeline creation failed!");
+        UNREACHABLE();
+    }
+    return VK_NULL_HANDLE;
+}
+
+vk::Pipeline BlitHelper::MakeDepthReinterpretPipeline(vk::ShaderModule fragment_shader,
+                                                      VideoCore::PixelFormat depth_format,
+                                                      bool write_stencil) {
+    const std::array stages = MakeStages(full_screen_vert, fragment_shader);
+    const auto renderpass =
+        renderpass_cache.GetRenderpass(VideoCore::PixelFormat::Invalid, depth_format, false);
+    const vk::StencilOpState stencil_write_op{
+        .failOp = vk::StencilOp::eReplace,
+        .passOp = vk::StencilOp::eReplace,
+        .depthFailOp = vk::StencilOp::eReplace,
+        .compareOp = vk::CompareOp::eAlways,
+        .compareMask = 0xFF,
+        .writeMask = 0xFF,
+        .reference = 0,
+    };
+    const vk::PipelineDepthStencilStateCreateInfo depth_stencil_state{
+        .depthTestEnable = VK_TRUE,
+        .depthWriteEnable = VK_TRUE,
+        .depthCompareOp = vk::CompareOp::eAlways,
+        .depthBoundsTestEnable = VK_FALSE,
+        .stencilTestEnable = write_stencil ? VK_TRUE : VK_FALSE,
+        .front = write_stencil ? stencil_write_op : vk::StencilOpState{},
+        .back = write_stencil ? stencil_write_op : vk::StencilOpState{},
+        .minDepthBounds = 0.0f,
+        .maxDepthBounds = 0.0f,
+    };
+    const vk::PipelineColorBlendStateCreateInfo no_color_blend{
+        .logicOpEnable = VK_FALSE,
+        .attachmentCount = 0,
+        .pAttachments = nullptr,
+    };
+    const vk::GraphicsPipelineCreateInfo pipeline_info{
+        .stageCount = static_cast<u32>(stages.size()),
+        .pStages = stages.data(),
+        .pVertexInputState = &PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+        .pInputAssemblyState = &PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+        .pTessellationState = nullptr,
+        .pViewportState = &PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+        .pRasterizationState = &PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+        .pMultisampleState = &PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+        .pDepthStencilState = &depth_stencil_state,
+        .pColorBlendState = &no_color_blend,
+        .pDynamicState = &PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+        .layout = single_texture_pipeline_layout,
+        .renderPass = renderpass,
+    };
+
+    if (const auto result = device.createGraphicsPipeline({}, pipeline_info);
+        result.result == vk::Result::eSuccess) {
+        return result.value;
+    } else {
+        LOG_CRITICAL(Render_Vulkan, "Depth reinterpret pipeline creation failed!");
         UNREACHABLE();
     }
     return VK_NULL_HANDLE;

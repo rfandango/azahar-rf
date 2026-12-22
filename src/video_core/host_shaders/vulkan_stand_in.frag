@@ -63,6 +63,9 @@
 #ifndef FAST_STAND_IN
 #define FAST_STAND_IN 0
 #endif
+#ifndef TANGENT_BASIS
+#define TANGENT_BASIS 0
+#endif
 #if HALF
 #define MED mediump
 #else
@@ -76,6 +79,9 @@ layout (location = 4) in vec2 texcoord2;
 layout (location = 5) in float texcoord0_w;
 #if BARYCENTRIC
 layout (location = 6) in pervertexEXT vec4 normquats[];
+#elif TANGENT_BASIS
+layout (location = 6) in vec3 basis_normal;
+layout (location = 9) in vec3 basis_tangent;
 #else
 layout (location = 6) in vec4 normquat;
 #endif
@@ -686,7 +692,11 @@ void Lighting() {
     MED vec4 diffuse_sum = vec4(lighting_global_ambient, 1.0);
     int count = min(si_lighting.x, 3);
     BRANCH if (count > 0) {
+#if TANGENT_BASIS
+        vec3 normal = normalize(basis_normal);
+#else
         vec3 normal = quaternion_rotate(normalize(normquat), vec3(0.0, 0.0, 1.0));
+#endif
         for (int i = 0; i < count; i++) {
             int num = si_lights[i].x;
             int light = si_lights[i].y;
@@ -723,6 +733,22 @@ void Lighting() {
         }
     }
 
+#if TANGENT_BASIS
+    vec3 base_normal = normalize(basis_normal);
+    vec3 normal = base_normal;
+    vec3 tangent = normalize(basis_tangent);
+    if (si_lighting.y != 0) {
+        vec3 ortho_tangent = basis_tangent - base_normal * dot(basis_tangent, base_normal);
+        float ot_len_sq = dot(ortho_tangent, ortho_tangent);
+        vec3 base_tangent =
+            ot_len_sq > 0.0 ? ortho_tangent * inversesqrt(ot_len_sq) : tangent;
+        vec3 base_bitangent = cross(base_normal, base_tangent);
+        normal = surface_normal.x * base_tangent + surface_normal.y * base_bitangent +
+                 surface_normal.z * base_normal;
+        tangent = surface_tangent.x * base_tangent + surface_tangent.y * base_bitangent +
+                  surface_tangent.z * base_normal;
+    }
+#else
 #if BARYCENTRIC
     vec4 normquat_0 = normquats[0];
     vec4 normquat_1 = normquats[1];
@@ -735,6 +761,7 @@ void Lighting() {
     vec4 normalized_normquat = normalize(normquat);
     vec3 normal = quaternion_rotate(normalized_normquat, surface_normal);
     vec3 tangent = quaternion_rotate(normalized_normquat, surface_tangent);
+#endif
 
     MED vec4 shadow = vec4(1.0);
     if ((flags & LIGHTING_SHADOW) != 0) {

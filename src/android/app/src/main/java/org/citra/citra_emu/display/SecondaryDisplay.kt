@@ -46,6 +46,7 @@ class SecondaryDisplay(val context: Context) : DisplayManager.DisplayListener {
     }
 
     fun updateSurface() {
+        reportSecondaryRefreshInfo(pres?.display)
         val surface = pres?.getSurfaceHolder()?.surface
         if (surface != null && surface.isValid) {
             NativeLibrary.secondarySurfaceChanged(surface)
@@ -118,12 +119,14 @@ class SecondaryDisplay(val context: Context) : DisplayManager.DisplayListener {
         }
 
         NativeLibrary.secondaryDisplayShown(currentDisplayId != -1)
+        reportSecondaryRefreshInfo(displayToUse)
 
         // if our presentation is already on the right display, ignore
         if (pres?.display == displayToUse) return
 
         // otherwise, make a new presentation
         releasePresentation()
+        reportSecondaryRefreshInfo(displayToUse)
 
         try {
             pres = SecondaryDisplayPresentation(context, displayToUse!!, this)
@@ -152,11 +155,32 @@ class SecondaryDisplay(val context: Context) : DisplayManager.DisplayListener {
             pres?.dismiss()
         } catch (_: Exception) { }
         pres = null
+        reportSecondaryRefreshInfo(null)
     }
 
     fun releaseVD() {
         displayManager.unregisterDisplayListener(this)
         vd.release()
+        reportSecondaryRefreshInfo(null)
+    }
+
+    private fun reportSecondaryRefreshInfo(display: Display?) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return
+        }
+        val activeHz: Float
+        val maxHz: Float
+        if (display == null || display == vd.display || currentDisplayId == -1) {
+            activeHz = 0f
+            maxHz = 0f
+        } else {
+            activeHz = display.mode?.refreshRate ?: display.refreshRate
+            maxHz = display.supportedModes.maxOfOrNull { it.refreshRate } ?: activeHz
+        }
+        try {
+            NativeLibrary.setSecondaryDisplayRefreshInfo(activeHz, maxHz)
+        } catch (_: UnsatisfiedLinkError) {
+        }
     }
 
     override fun onDisplayAdded(displayId: Int) {

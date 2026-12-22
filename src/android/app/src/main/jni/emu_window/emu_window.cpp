@@ -720,7 +720,12 @@ void EmuWindow_Android::ReportFrameWork() {
     if (performance_hint->ReportsGpuTime()) {
         system.GPU().Renderer().WantGpuTime(true);
     }
-    performance_hint->ReportWork(system.perf_stats->GetLastSystemFrameTime(), target,
+    auto actual_work = system.perf_stats->GetLastSystemFrameTime();
+    if (const s64 ra_floor_us = system.GetRunAheadAdpfWorkFloorUs(); ra_floor_us > 0) [[unlikely]] {
+        actual_work = std::max(actual_work, std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                std::chrono::microseconds{ra_floor_us}));
+    }
+    performance_hint->ReportWork(actual_work, target,
                                  system.GPU().Renderer().LastVBlankGpuTime());
 }
 

@@ -428,7 +428,7 @@ void IR_USER::ReleaseReceivedData(Kernel::HLERequestContext& ctx) {
 }
 
 IR_USER::IR_USER(Core::System& system) : ServiceFramework("ir:USER", 1) {
-    const FunctionInfo functions[] = {
+    static constexpr FunctionInfo functions[] = {
         // clang-format off
         {0x0001, nullptr, "InitializeIrNop"},
         {0x0002, &IR_USER::FinalizeIrNop, "FinalizeIrNop"},

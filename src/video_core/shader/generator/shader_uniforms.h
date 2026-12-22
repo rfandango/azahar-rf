@@ -97,7 +97,9 @@ struct VSUniformData {
 #endif
     /// For a top screen shown at another shape than the console's 5:3: what a vertex's clip
     /// coordinates are multiplied by, x and y for one with perspective, z (applied to y) for
-    /// one without. All ones where nothing is to change. See Pica::PicaCore::DecideWideScales.
+    /// one without, and w as the host half-viewport height for snapping squeezed flat-2D Y
+    /// coordinates to whole host pixel boundaries (0 disables snapping). All ones (with w = 0)
+    /// where nothing is to change. See Pica::PicaCore::DecideWideScales.
     /// Last, as only shaders made for that have it.
     alignas(16) Common::Vec4f wide{1.f, 1.f, 1.f, 0.f};
 };

@@ -52,14 +52,27 @@ public:
         return find(key) != m_list.end();
     }
 
+    // Looks up an element without inserting on a miss. Moves a hit to the front of the LRU list
+    // without allocating list nodes.
+    value_type* try_get(const key_type& key) {
+        auto i = find_mut(key);
+        if (i == m_list.end()) {
+            return nullptr;
+        }
+        if (i != m_list.begin()) {
+            m_list.splice(m_list.begin(), m_list, i);
+        }
+        return &m_array[i->second];
+    }
+
     // Requests an element from the cache. If it is not found,
     // the element is inserted using its key.
     // Returns whether the element was present in the cache
     // and a reference to the element itself.
     std::pair<bool, value_type&> request(const key_type& key) {
         // lookup value in the cache
-        auto i = find(key);
-        if (i == m_list.cend()) {
+        auto i = find_mut(key);
+        if (i == m_list.end()) {
             std::size_t next_index = size();
             // insert item into the cache, but first check if it is full
             if (next_index >= capacity()) {
@@ -73,19 +86,10 @@ public:
         }
         // return the value, but first update its place in the most
         // recently used list
-        if (i != m_list.cbegin()) {
-            // move item to the front of the most recently used list
-            auto backup = *i;
-            m_list.erase(i);
-            m_list.push_front(backup);
-
-            // return the value
-            return std::pair<bool, value_type&>(true, m_array[backup.second]);
-        } else {
-            // the item is already at the front of the most recently
-            // used list so just return it
-            return std::pair<bool, value_type&>(true, m_array[i->second]);
+        if (i != m_list.begin()) {
+            m_list.splice(m_list.begin(), m_list, i);
         }
+        return std::pair<bool, value_type&>(true, m_array[i->second]);
     }
 
     void clear() {
@@ -95,6 +99,11 @@ public:
 private:
     typename list_type::const_iterator find(const key_type& key) const {
         return std::find_if(m_list.cbegin(), m_list.cend(),
+                            [&key](const auto& el) { return el.first == key; });
+    }
+
+    typename list_type::iterator find_mut(const key_type& key) {
+        return std::find_if(m_list.begin(), m_list.end(),
                             [&key](const auto& el) { return el.first == key; });
     }
 

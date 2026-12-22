@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <optional>
 #include <boost/icl/right_open_interval.hpp>
 #include "common/math_util.h"
 #include "video_core/custom_textures/custom_format.h"
@@ -29,6 +30,24 @@ public:
 
     /// Returns true if params can be used for texcopy
     bool CanTexCopy(const SurfaceParams& texcopy_params) const;
+
+    /// Decomposition of a contiguous, 8x8-tile-aligned, row-unaligned tiled TextureCopy into
+    /// two exact horizontal strips: the right side of rows [start_ty..start_ty+H) maps to the
+    /// left side of the destination, and the left side of rows [start_ty+1..start_ty+H+1) maps
+    /// to the right side of the destination.
+    struct SplitTiledTexCopy {
+        u32 level{};
+        u32 copy_width{};
+        u32 copy_height{};
+        Common::Rectangle<u32> src_left_strip{};  ///< Right strip of src -> left strip of dst
+        Common::Rectangle<u32> src_right_strip{}; ///< Left strip of src -> right strip of dst
+        u32 dst_left_width{};                     ///< Width of the first strip in dst pixels
+    };
+
+    /// Returns the exact two-strip GPU decomposition when a contiguous tiled TextureCopy starts
+    /// on an 8x8-tile boundary mid-tile-row and spans whole tile rows, or nullopt otherwise.
+    [[nodiscard]] std::optional<SplitTiledTexCopy> TrySplitTiledTexCopy(PAddr copy_addr,
+                                                                        u32 copy_size) const;
 
     /// Updates remaining members from the already set addr, width, height and pixel_format
     void UpdateParams();

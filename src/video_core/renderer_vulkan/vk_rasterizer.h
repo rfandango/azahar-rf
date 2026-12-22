@@ -76,6 +76,9 @@ public:
                            u32 pixel_stride, ScreenInfo& screen_info);
     bool AccelerateDrawBatch(bool is_indexed) override;
     bool AccelerateDrawBatch(bool is_indexed, const VideoCore::DrawHints& hints) override;
+    bool IsUpscaled() const override {
+        return res_cache.IsUpscaled();
+    }
     bool WantsDepthResets(bool stencil_too) const override;
     std::pair<PAddr, PAddr> MemoryWithPartsLeftBehind() const override {
         return runtime.PartsLeftBehind();
@@ -125,6 +128,7 @@ private:
                           const VideoCore::DrawTexelBounds* texel_bounds);
 
     void NoteTexelSteppedUnits(u32 units);
+    void NoteNativeBlurTarget(u32 units);
 
     /// A bit for each texture unit of the draw whose surface has its rows from the top (an ETC1
     /// texture kept in its blocks), set by SyncTextureUnits for the fragment shader's choice
@@ -178,7 +182,8 @@ private:
                           float depth, u8 stencil, const std::optional<std::array<u8, 4>>& colour);
 
     /// Internal implementation for AccelerateDrawBatch
-    bool AccelerateDrawBatchInternal(bool is_indexed);
+    bool AccelerateDrawBatchInternal(bool is_indexed, u64 culled_triangle_mask = 0);
+    u32 SetupFilteredIndexArray(bool is_indexed, u64 culled_triangle_mask);
 
     /// Setup index array for AccelerateDrawBatch: uploads the indices where that is needed and
     /// says where the draw finds them (index_binding)

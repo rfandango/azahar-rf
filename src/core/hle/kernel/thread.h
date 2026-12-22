@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <span>
 #include <string>
@@ -418,6 +419,10 @@ public:
     /// is scheduled, instead of running a full slice. Temp debugger state, so it is not serialized.
     bool gdb_single_step = false;
 
+    /// True if WakeAfterDelay() may have scheduled a ThreadWakeupEventType for this thread that
+    /// has not yet been unscheduled. Not serialized; conservatively set to true on savestate load.
+    std::atomic<bool> has_wakeup_event{false};
+
 private:
     ThreadManager& thread_manager;
 
@@ -444,6 +449,7 @@ std::shared_ptr<Thread> SetupMainThread(KernelSystem& kernel, u32 entry_point, u
 } // namespace Kernel
 
 BOOST_CLASS_EXPORT_KEY(Kernel::Thread)
+BOOST_CLASS_VERSION(Kernel::Thread, 1)
 BOOST_CLASS_EXPORT_KEY(Kernel::WakeupCallback)
 
 namespace boost::serialization {

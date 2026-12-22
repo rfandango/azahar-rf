@@ -93,7 +93,8 @@ void File::Read(Kernel::HLERequestContext& ctx) {
                   offset, length, backend->GetSize());
     }
 
-    const bool allows_cache_reads = backend->AllowsCachedReads();
+    const bool allows_cache_reads =
+        backend->AllowsCachedReads() && !Core::System::GetInstance().IsRunAheadSpeculating();
 #ifdef CITRA_ENABLE_TRACE_MARKERS
     if (Kernel::WaitTrace::PointsArmed()) {
         Kernel::WaitTrace::NotePoint(
@@ -161,14 +162,16 @@ void File::Read(Kernel::HLERequestContext& ctx) {
     async_data->length = length;
     async_data->offset = offset;
     async_data->cache_ready = backend->CacheReady(offset, length);
-    const bool really_async = !async_data->cache_ready;
+    const bool sync_for_run_ahead = Core::RunAheadPolicy::ShouldCompleteReadSynchronously(
+        Core::System::GetInstance().IsRunAheadActive(), async_data->cache_ready, length);
+    const bool really_async = !async_data->cache_ready && !sync_for_run_ahead;
     if (really_async) {
         async_data->pre_timer = std::chrono::steady_clock::now();
     }
 
     // LOG_DEBUG(Service_FS, "cache={}, offset={}, length={}", cache_ready, offset, length);
     ctx.RunAsync(
-        [this, async_data](Kernel::HLERequestContext& ctx) {
+        [this, async_data, sync_for_run_ahead](Kernel::HLERequestContext& ctx) {
             async_data->data = std::make_unique_for_overwrite<u8[]>(async_data->length);
             const auto read =
                 backend->Read(async_data->offset, async_data->length, async_data->data.get());
@@ -179,6 +182,11 @@ void File::Read(Kernel::HLERequestContext& ctx) {
                 async_data->ret = ResultSuccess;
                 // Never copy more than was requested, even if the backend reports more.
                 async_data->read_size = std::min<std::size_t>(*read, async_data->length);
+            }
+
+            if (sync_for_run_ahead) {
+                async_data->delay_ns = 0;
+                return s64{0};
             }
 
             const auto read_delay = static_cast<s64>(backend->GetReadDelayNs(async_data->length));
@@ -254,6 +262,16 @@ void File::Write(Kernel::HLERequestContext& ctx) {
     if (file->subfile) {
         rb.Push(FileSys::ResultUnsupportedOpenFlags);
         rb.Push<u32>(0);
+        rb.PushMappedBuffer(buffer);
+        return;
+    }
+
+    // Never allow speculative Run-Ahead frames to mutate real storage/save files: abort
+    // speculation so the engine rolls back and performs the true write on the canonical frame.
+    if (Core::System::GetInstance().IsRunAheadSpeculating()) {
+        Core::System::GetInstance().NoteRunAheadSpeculationAbort();
+        rb.Push(ResultSuccess);
+        rb.Push<u32>(length);
         rb.PushMappedBuffer(buffer);
         return;
     }
@@ -345,6 +363,13 @@ void File::SetSize(Kernel::HLERequestContext& ctx) {
     if (file->subfile) {
         IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
         rb.Push(FileSys::ResultUnsupportedOpenFlags);
+        return;
+    }
+
+    if (Core::System::GetInstance().IsRunAheadSpeculating()) {
+        Core::System::GetInstance().NoteRunAheadSpeculationAbort();
+        IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
+        rb.Push(ResultSuccess);
         return;
     }
 

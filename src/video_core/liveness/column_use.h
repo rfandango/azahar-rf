@@ -15,9 +15,10 @@ namespace VideoCore {
 /**
  * Isolated zero-cost column-usage and shared-depth trackers for FrameLiveness (Phase 2 C-3).
  *
- * - `ColumnUseTracker`: Tracks how many columns of a colour buffer draws actually reach (games
- *   draw a 240-column screen into a 256-wide buffer; a draw spanning the in-use columns replaces
- *   what the buffer held). Invalidates when non-draw writes or conflicting layouts touch the range.
+ * - `ColumnUseTracker`: Tracks how many columns of a colour or depth buffer draws actually reach
+ *   (games draw a 240-column screen into a 256-wide buffer; a draw spanning the in-use columns
+ *   replaces what the buffer held). Invalidates when non-draw writes or conflicting layouts touch
+ *   the range.
  * - `DepthUseTracker`: Tracks whether a depth buffer has been paired with more than one colour
  *   buffer within `SHARED_FOR` frames.
  *
@@ -49,35 +50,12 @@ public:
         }
         last_draw = draw;
 
+        if (!colour_buffer.Empty()) {
+            TrackBuffer(colour_buffer, draw.right, draw.frame);
+        }
         if (!depth_buffer.Empty()) {
-            NoteWholeWrite(depth_buffer, draw.frame);
+            TrackBuffer(depth_buffer, draw.right, draw.frame);
         }
-        if (draw.colour == 0) {
-            return true;
-        }
-
-        ColumnUse* use = nullptr;
-        for (ColumnUse& known : uses) {
-            if (known.buffer.start == colour_buffer.start &&
-                known.buffer.layout == colour_buffer.layout) {
-                use = &known;
-            }
-        }
-        // The same memory as a surface with other rows: its columns are not those of this one.
-        NoteWholeWrite(colour_buffer, draw.frame, use != nullptr ? draw.colour : 0);
-        const u32 stretch = draw.frame / Thresholds::COLUMN_STRETCH;
-        if (use == nullptr) {
-            use = &*std::ranges::min_element(uses, {}, &ColumnUse::last_frame);
-            *use = ColumnUse{.buffer = colour_buffer, .stretch = stretch, .whole_frame = draw.frame};
-        }
-        if (use->stretch != stretch) {
-            use->before = use->stretch + 1 == stretch ? use->now : 0;
-            use->now = 0;
-            use->stretch = stretch;
-        }
-        use->buffer.end = std::max(use->buffer.end, colour_buffer.end);
-        use->now = std::max(use->now, draw.right);
-        use->last_frame = draw.frame;
         return true;
     }
 
@@ -93,12 +71,12 @@ public:
         }
     }
 
-    /// Whether a viewport `[viewport_left, viewport_right]` spans all columns in use of the colour
-    /// buffer `(colour, layout)` at `frame`.
-    [[nodiscard]] bool ViewportSpansColumnsInUse(PAddr colour, u32 layout, s32 viewport_left,
+    /// Whether a viewport `[viewport_left, viewport_right]` spans all columns in use of the buffer
+    /// `(addr, layout)` at `frame`.
+    [[nodiscard]] bool ViewportSpansColumnsInUse(PAddr addr, u32 layout, s32 viewport_left,
                                                  f32 viewport_right, u32 frame) const noexcept {
         const auto use = std::ranges::find_if(uses, [&](const ColumnUse& known) {
-            return known.buffer.start == colour && known.buffer.layout == layout;
+            return known.buffer.start == addr && known.buffer.layout == layout;
         });
         return use != uses.end() && use->before != 0 &&
                frame - use->whole_frame > Thresholds::COLUMN_STRETCH && viewport_left <= 0 &&
@@ -111,6 +89,30 @@ public:
     }
 
 private:
+    void TrackBuffer(const MemoryRange& buffer, u32 right, u32 frame) noexcept {
+        ColumnUse* use = nullptr;
+        for (ColumnUse& known : uses) {
+            if (known.buffer.start == buffer.start && known.buffer.layout == buffer.layout) {
+                use = &known;
+            }
+        }
+        // The same memory as a surface with other rows or layout: its columns are not those of this one.
+        NoteWholeWrite(buffer, frame, use != nullptr ? buffer.start : 0);
+        const u32 stretch = frame / Thresholds::COLUMN_STRETCH;
+        if (use == nullptr) {
+            use = &*std::ranges::min_element(uses, {}, &ColumnUse::last_frame);
+            *use = ColumnUse{.buffer = buffer, .stretch = stretch, .whole_frame = frame};
+        }
+        if (use->stretch != stretch) {
+            use->before = use->stretch + 1 == stretch ? use->now : 0;
+            use->now = 0;
+            use->stretch = stretch;
+        }
+        use->buffer.end = std::max(use->buffer.end, buffer.end);
+        use->now = std::max(use->now, right);
+        use->last_frame = frame;
+    }
+
     struct ColumnUse {
         MemoryRange buffer;
         u32 now{};
@@ -120,7 +122,7 @@ private:
         u32 last_frame{};
     };
 
-    std::array<ColumnUse, 8> uses{};
+    std::array<ColumnUse, 12> uses{};
     DrawKey last_draw{};
 };
 

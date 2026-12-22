@@ -31,7 +31,8 @@ std::vector<u32> GenerateVertexShader(const Pica::ShaderSetup& setup, const Pica
 /**
  * Emits the SPIR-V 1.3 pass-through vertex shader used for CPU-shaded draws and stand-in warming.
  */
-std::vector<u32> GenerateTrivialVertexShader(bool use_clip_planes, bool wide = false);
+std::vector<u32> GenerateTrivialVertexShader(bool use_clip_planes, bool wide = false,
+                                             bool use_tangent_basis = false);
 
 /**
  * Emits the SPIR-V 1.3 fixed geometry shader used to align per-vertex normal quaternions on GPUs

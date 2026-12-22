@@ -151,12 +151,40 @@ public:
     ~Module();
     void ReloadCameraDevices();
 
+    /// Transfers live host camera backends from a previous CAM::Module instance so Run-Ahead
+    /// rollbacks do not tear down and reopen OS camera devices.
+    void MoveCamerasFrom(Module& other);
+
+    /// Reopens camera implementations and restarts active capture/receive pipelines after a full
+    /// savestate load (`.cst`).
+    void ReconcileHostResourcesAfterStateLoad();
+
     class Interface : public ServiceFramework<Interface> {
     public:
         Interface(std::shared_ptr<Module> cam, const char* name, u32 max_session);
         ~Interface();
 
         std::shared_ptr<Module> GetModule() const;
+
+        bool NeedsRunAheadHostTransfer() const override {
+            return true;
+        }
+        const void* GetRunAheadModuleKey() const override {
+            return cam.get();
+        }
+        void TransferHostStateFrom(Kernel::SessionRequestHandler& prev) override {
+            if (cam) {
+                if (auto prev_mod = static_cast<Interface&>(prev).cam;
+                    prev_mod && prev_mod != cam) {
+                    cam->MoveCamerasFrom(*prev_mod);
+                }
+            }
+        }
+        void ReconcileHostResourcesAfterStateLoad() override {
+            if (cam) {
+                cam->ReconcileHostResourcesAfterStateLoad();
+            }
+        }
 
     protected:
         /**

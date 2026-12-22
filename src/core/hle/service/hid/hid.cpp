@@ -45,9 +45,8 @@ void Module::serialize(Archive& ar, const unsigned int file_version) {
     ar & next_gyroscope_index;
     ar & enable_accelerometer_count;
     ar & enable_gyroscope_count;
-    if (Archive::is_loading::value) {
-        LoadInputDevices();
-    }
+    // Input devices load lazily via `is_device_reload_pending{true}` on the next poll callback
+    // unless transferred in place by `MoveInputDevicesFrom()`.
     ar & state.hex;
     ar & circle_pad_old_x;
     ar & circle_pad_old_y;
@@ -114,6 +113,18 @@ DirectionState GetStickDirectionState(s16 circle_pad_x, s16 circle_pad_y) {
     return state;
 }
 
+void Module::MoveInputDevicesFrom(Module& other) {
+    buttons = std::move(other.buttons);
+    circle_pad = std::move(other.circle_pad);
+    motion_device = std::move(other.motion_device);
+    controller_touch_device = std::move(other.controller_touch_device);
+    touch_device = std::move(other.touch_device);
+    touch_btn_device = std::move(other.touch_btn_device);
+    artic_controller = std::move(other.artic_controller);
+    artic_client = std::move(other.artic_client);
+    is_device_reload_pending.store(other.is_device_reload_pending.load());
+}
+
 void Module::LoadInputDevices() {
     LOG_DEBUG(Frontend, "Loading input devices");
     std::transform(Settings::values.current_input_profile.buttons.begin() +
@@ -143,13 +154,67 @@ void Module::LoadInputDevices() {
 
 void Module::UpdatePadCallback(std::uintptr_t user_data, s64 cycles_late) {
     SharedMem* mem = reinterpret_cast<SharedMem*>(shared_mem->GetPointer());
+    system.Memory().RecordRunAheadWritePtr(mem, sizeof(SharedMem));
 
     if (is_device_reload_pending.exchange(false))
         LoadInputDevices();
 
     using namespace Settings::NativeButton;
 
-    if (artic_controller.get() && artic_controller->IsReady()) {
+    if (run_ahead_frozen_input.has_value()) {
+        const auto& frozen = *run_ahead_frozen_input;
+        state.hex = frozen.buttons;
+        const s16 circle_pad_new_x = frozen.circle_x;
+        const s16 circle_pad_new_y = frozen.circle_y;
+        s16 circle_pad_x = (circle_pad_new_x +
+                            std::accumulate(circle_pad_old_x.begin(), circle_pad_old_x.end(), 0)) /
+                           CIRCLE_PAD_AVERAGING;
+        s16 circle_pad_y = (circle_pad_new_y +
+                            std::accumulate(circle_pad_old_y.begin(), circle_pad_old_y.end(), 0)) /
+                           CIRCLE_PAD_AVERAGING;
+        circle_pad_old_x.erase(circle_pad_old_x.begin());
+        circle_pad_old_x.push_back(circle_pad_new_x);
+        circle_pad_old_y.erase(circle_pad_old_y.begin());
+        circle_pad_old_y.push_back(circle_pad_new_y);
+
+        system.Movie().HandlePadAndCircleStatus(state, circle_pad_x, circle_pad_y);
+
+        const DirectionState direction = GetStickDirectionState(circle_pad_x, circle_pad_y);
+        state.circle_up.Assign(direction.up);
+        state.circle_down.Assign(direction.down);
+        state.circle_left.Assign(direction.left);
+        state.circle_right.Assign(direction.right);
+
+        mem->pad.current_state.hex = state.hex;
+        mem->pad.index = next_pad_index;
+        next_pad_index = (next_pad_index + 1) % mem->pad.entries.size();
+
+        u32 last_entry_index = (mem->pad.index - 1) % mem->pad.entries.size();
+        PadState old_state = mem->pad.entries[last_entry_index].current_state;
+        PadState changed = {{(state.hex ^ old_state.hex)}};
+
+        PadDataEntry& pad_entry = mem->pad.entries[mem->pad.index];
+        pad_entry.current_state.hex = state.hex;
+        pad_entry.delta_additions.hex = changed.hex & state.hex;
+        pad_entry.delta_removals.hex = changed.hex & old_state.hex;
+        pad_entry.circle_pad_x = circle_pad_x;
+        pad_entry.circle_pad_y = circle_pad_y;
+
+        if (mem->pad.index == 0) {
+            mem->pad.index_reset_ticks_previous = mem->pad.index_reset_ticks;
+            mem->pad.index_reset_ticks = (s64)system.CoreTiming().GetTicks();
+        }
+
+        mem->touch.index = next_touch_index;
+        next_touch_index = (next_touch_index + 1) % mem->touch.entries.size();
+
+        TouchDataEntry& touch_entry = mem->touch.entries[mem->touch.index];
+        touch_entry.x = frozen.touch_x;
+        touch_entry.y = frozen.touch_y;
+        touch_entry.valid.Assign(frozen.touch_valid ? 1 : 0);
+
+        system.Movie().HandleTouchStatus(touch_entry);
+    } else if (artic_controller.get() && artic_controller->IsReady()) {
         constexpr u32 HID_VALID_KEYS = 0xF0003FFF;
         constexpr u32 LIBCTRU_TOUCH_KEY = (1 << 20);
 
@@ -347,6 +412,10 @@ void Module::RestartPadUpdates() {
 
 void Module::UpdateAccelerometerCallback(std::uintptr_t user_data, s64 cycles_late) {
     SharedMem* mem = reinterpret_cast<SharedMem*>(shared_mem->GetPointer());
+    system.Memory().RecordRunAheadWritePtr(mem, sizeof(SharedMem));
+
+    if (is_device_reload_pending.exchange(false))
+        LoadInputDevices();
 
     mem->accelerometer.index = next_accelerometer_index;
     next_accelerometer_index = (next_accelerometer_index + 1) % mem->accelerometer.entries.size();
@@ -400,6 +469,10 @@ void Module::UpdateAccelerometerCallback(std::uintptr_t user_data, s64 cycles_la
 
 void Module::UpdateGyroscopeCallback(std::uintptr_t user_data, s64 cycles_late) {
     SharedMem* mem = reinterpret_cast<SharedMem*>(shared_mem->GetPointer());
+    system.Memory().RecordRunAheadWritePtr(mem, sizeof(SharedMem));
+
+    if (is_device_reload_pending.exchange(false))
+        LoadInputDevices();
 
     mem->gyroscope.index = next_gyroscope_index;
     next_gyroscope_index = (next_gyroscope_index + 1) % mem->gyroscope.entries.size();
@@ -745,6 +818,108 @@ void Module::SetInputOverride(const InputOverride& input) {
 Module::InputOverride Module::GetInputOverride() const {
     std::scoped_lock lock{input_override_mutex};
     return input_override;
+}
+
+Core::RunAheadPolicy::InputSnapshot Module::SampleLiveHostInput() {
+    if (is_device_reload_pending.exchange(false)) {
+        LoadInputDevices();
+    }
+
+    Core::RunAheadPolicy::InputSnapshot snap{};
+    using namespace Settings::NativeButton;
+
+    if (artic_controller.get() && artic_controller->IsReady()) {
+        constexpr u32 HID_VALID_KEYS = 0xF0003FFF;
+        constexpr u32 LIBCTRU_TOUCH_KEY = (1 << 20);
+        const auto data = artic_controller->GetControllerData();
+        snap.buttons = data.pad & HID_VALID_KEYS;
+        snap.circle_x = data.c_pad_x;
+        snap.circle_y = data.c_pad_y;
+        snap.touch_valid = (data.pad & LIBCTRU_TOUCH_KEY) != 0;
+        snap.touch_x = static_cast<u16>(data.touch_x);
+        snap.touch_y = static_cast<u16>(data.touch_y);
+        snap.cstick_x = data.c_stick_x;
+        snap.cstick_y = data.c_stick_y;
+        return snap;
+    }
+
+    PadState pad{};
+    pad.a.Assign(buttons[A - BUTTON_HID_BEGIN]->GetStatus());
+    pad.b.Assign(buttons[B - BUTTON_HID_BEGIN]->GetStatus());
+    pad.x.Assign(buttons[X - BUTTON_HID_BEGIN]->GetStatus());
+    pad.y.Assign(buttons[Y - BUTTON_HID_BEGIN]->GetStatus());
+    pad.right.Assign(buttons[Right - BUTTON_HID_BEGIN]->GetStatus());
+    pad.left.Assign(buttons[Left - BUTTON_HID_BEGIN]->GetStatus());
+    pad.up.Assign(buttons[Up - BUTTON_HID_BEGIN]->GetStatus());
+    pad.down.Assign(buttons[Down - BUTTON_HID_BEGIN]->GetStatus());
+    pad.l.Assign(buttons[L - BUTTON_HID_BEGIN]->GetStatus());
+    pad.r.Assign(buttons[R - BUTTON_HID_BEGIN]->GetStatus());
+    pad.start.Assign(buttons[Start - BUTTON_HID_BEGIN]->GetStatus());
+    pad.select.Assign(buttons[Select - BUTTON_HID_BEGIN]->GetStatus());
+    pad.debug.Assign(buttons[Debug - BUTTON_HID_BEGIN]->GetStatus());
+    pad.gpio14.Assign(buttons[Gpio14 - BUTTON_HID_BEGIN]->GetStatus());
+
+    const InputOverride input = GetInputOverride();
+    pad.hex |= input.buttons;
+    snap.buttons = pad.hex;
+
+    float circle_pad_x_f = 0.0f;
+    float circle_pad_y_f = 0.0f;
+    std::tie(circle_pad_x_f, circle_pad_y_f) = circle_pad->GetStatus();
+    constexpr int MAX_CIRCLEPAD_POS = 0x9A;
+    s16 circle_pad_new_x = static_cast<s16>(std::roundf(circle_pad_x_f * MAX_CIRCLEPAD_POS));
+    s16 circle_pad_new_y = static_cast<s16>(std::roundf(circle_pad_y_f * MAX_CIRCLEPAD_POS));
+    if (input.circle_pad_set) {
+        circle_pad_new_x =
+            std::clamp<s16>(input.circle_pad_x, -MAX_CIRCLEPAD_POS, MAX_CIRCLEPAD_POS);
+        circle_pad_new_y =
+            std::clamp<s16>(input.circle_pad_y, -MAX_CIRCLEPAD_POS, MAX_CIRCLEPAD_POS);
+    }
+    snap.circle_x = circle_pad_new_x;
+    snap.circle_y = circle_pad_new_y;
+
+    bool pressed = false;
+    float x = 0.0f;
+    float y = 0.0f;
+    std::tie(x, y, pressed) = touch_device->GetStatus();
+    if (!pressed && touch_btn_device) {
+        std::tie(x, y, pressed) = touch_btn_device->GetStatus();
+    }
+    if (!pressed && controller_touch_device) {
+        std::tie(x, y, pressed) = controller_touch_device->GetStatus();
+    }
+    snap.touch_x = static_cast<u16>(x * Core::kScreenBottomWidth);
+    snap.touch_y = static_cast<u16>(y * Core::kScreenBottomHeight);
+    if (!pressed && input.touch_pressed) {
+        pressed = true;
+        snap.touch_x = std::min<u16>(input.touch_x, Core::kScreenBottomWidth - 1);
+        snap.touch_y = std::min<u16>(input.touch_y, Core::kScreenBottomHeight - 1);
+    }
+    snap.touch_valid = pressed;
+
+    if (auto ir_rst = system.ServiceManager().GetService<Service::IR::IR_RST>("ir:rst")) {
+        u32 extra_buttons = 0;
+        s16 c_x = 0;
+        s16 c_y = 0;
+        ir_rst->SampleLiveExtraInput(extra_buttons, c_x, c_y);
+        snap.buttons |= extra_buttons;
+        snap.cstick_x = c_x;
+        snap.cstick_y = c_y;
+    }
+
+    return snap;
+}
+
+void Module::SetRunAheadFrozenInput(std::optional<Core::RunAheadPolicy::InputSnapshot> snapshot) {
+    run_ahead_frozen_input = snapshot;
+    if (auto ir_rst = system.ServiceManager().GetService<Service::IR::IR_RST>("ir:rst")) {
+        if (snapshot.has_value()) {
+            ir_rst->SetRunAheadFrozenExtraInput(snapshot->buttons, snapshot->cstick_x,
+                                                snapshot->cstick_y);
+        } else {
+            ir_rst->ClearRunAheadFrozenExtraInput();
+        }
+    }
 }
 
 std::shared_ptr<Module> GetModule(Core::System& system) {

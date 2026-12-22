@@ -40,7 +40,16 @@ void OnlineService::serialize(Archive& ar, const unsigned int) {
 SERIALIZE_IMPL(OnlineService)
 
 template <class Archive>
-void BossTaskProperties::serialize(Archive& ar, const unsigned int) {
+void BossTaskProperties::serialize(Archive& ar, const unsigned int file_version) {
+    if (file_version >= 1) {
+        ar & modified;
+        if (!modified) {
+            return;
+        }
+        ar & task_result;
+        ar & properties;
+        return;
+    }
     ar & task_result;
     ar & properties;
 }
@@ -132,6 +141,7 @@ Result OnlineService::InitializeSession(u64 init_program_id) {
         std::vector<u8> url_vector(URL_SIZE);
         std::memcpy(url_vector.data(), ss_data.url.data(), URL_SIZE);
         current_props.properties[PropertyID::Url] = url_vector;
+        current_props.modified = true;
 
         const auto task_id = std::string(sv_data.task_id.data());
         if (task_id_list.contains(task_id)) {
@@ -177,6 +187,9 @@ Result OnlineService::UnregisterTask(const u32 size, Kernel::MappedBuffer& buffe
 }
 
 void OnlineService::GetTaskIdList() {
+    if (!task_id_list.empty()) {
+        current_props.modified = true;
+    }
     current_props.properties[PropertyID::TotalTasks] = static_cast<u16>(task_id_list.size());
 
     const auto num_task_ids = TASKIDLIST_SIZE / TASK_ID_SIZE;
@@ -477,6 +490,7 @@ Result OnlineService::SendProperty(const u16 id, const u32 size, Kernel::MappedB
     }
 
     auto& prop = current_props.properties[property_id];
+    current_props.modified = true;
     auto read_pod = [&]<typename T>(T& old_prop) {
         static_assert(std::is_trivial<T>::value, "Only trivial types are allowed for read_pod");
         if (size != sizeof(old_prop)) {
@@ -535,6 +549,7 @@ Result OnlineService::ReceiveProperty(const u16 id, const u32 size, Kernel::Mapp
     };
 
     auto& prop = current_props.properties[property_id];
+    current_props.modified = true;
     std::visit(overload{[&](u8& cur_prop) { write_pod(cur_prop); },
                         [&](u16& cur_prop) { write_pod(cur_prop); },
                         [&](u32& cur_prop) { write_pod(cur_prop); },

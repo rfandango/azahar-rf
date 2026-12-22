@@ -28,6 +28,7 @@ namespace Service::CECD {
 class Module final {
 public:
     explicit Module(Core::System& system);
+    Module(Core::System& system, Service::DeserializeTag);
     ~Module();
 
     enum class CecCommand : u32 {

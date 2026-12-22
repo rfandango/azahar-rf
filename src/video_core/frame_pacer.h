@@ -28,6 +28,7 @@
 #include <limits>
 #include <mutex>
 #include "common/common_types.h"
+#include "video_core/heuristics/low_latency_pacing_policy.h"
 
 namespace VideoCore {
 
@@ -81,6 +82,14 @@ public:
     /// Stops pacing until the next image, as after a pause or while the speed is not the
     /// normal one.
     void Reset();
+
+    /// Enables or disables Low-Latency Pacing mode (resets lead state on toggle).
+    void SetLowLatency(bool enabled);
+
+    /// Whether the pacer is actively pacing images to display refreshes.
+    bool IsActive() const {
+        return pacing_active.load(std::memory_order_relaxed);
+    }
 
     /// Emulation speed that keeps VBlanks in step with the display, relative to the nominal
     /// speed. 1 when they are not being kept in step.
@@ -181,7 +190,11 @@ private:
     s64 image_wait_total{};
     s64 image_wait_since{};
 
+    bool low_latency_enabled{};
+    LowLatencyPacingPolicy low_latency_policy;
+
     std::atomic<double> speed_scale{1.0};
+    std::atomic<bool> pacing_active{false};
 };
 
 } // namespace VideoCore

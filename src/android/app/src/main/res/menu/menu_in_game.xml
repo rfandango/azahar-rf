@@ -53,6 +53,11 @@
         android:title="@string/screen_upscaling" />
 
     <item
+        android:id="@+id/menu_latency_settings"
+        android:icon="@drawable/ic_stats"
+        android:title="@string/latency_and_run_ahead" />
+
+    <item
         android:id="@+id/menu_lock_drawer"
         android:icon="@drawable/ic_unlocked"
         android:title="@string/lock_drawer" />

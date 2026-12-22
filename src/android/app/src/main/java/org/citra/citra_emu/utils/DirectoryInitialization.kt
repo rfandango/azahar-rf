@@ -6,6 +6,8 @@ package org.citra.citra_emu.utils
 
 import android.content.Context
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -87,6 +89,29 @@ object DirectoryInitialization {
             }
             return userPath
         }
+
+    /**
+     * Returns the Citra user directory as a raw [File] on vanilla builds when direct filesystem
+     * access is permitted, matching C++ `AndroidUtils::CanUseRawFS()` and avoiding Android 16 SAF
+     * `ExternalStorageProvider` enumeration desyncs. Returns null on Google Play builds or when
+     * raw storage access is unavailable.
+     */
+    fun userRootRawDir(): File? {
+        if (BuildUtil.isGooglePlayBuild) return null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+            !Environment.isExternalStorageManager()
+        ) {
+            return null
+        }
+        val nativePath = try {
+            NativeLibrary.getUserDirectory()
+        } catch (_: Exception) {
+            ""
+        }
+        if (nativePath.isEmpty()) return null
+        val dir = File(nativePath)
+        return if (dir.exists() && dir.isDirectory && dir.canRead()) dir else null
+    }
 
     fun setCitraUserDirectory(): Boolean {
         val dataPath = PermissionsHandler.citraDirectory

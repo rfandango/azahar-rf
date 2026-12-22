@@ -98,6 +98,10 @@ public:
         called_next = index;
     }
 
+    void SetRunAheadSuppressed(bool suppressed) noexcept {
+        run_ahead_suppressed = suppressed;
+    }
+
     /// Returns the handed-over copy of a jumped-to list if it matches, or nullptr.
     const u8* TakenCalledList(Memory::MemorySystem& memory, PAddr addr, u32 size);
 
@@ -113,6 +117,7 @@ private:
     const std::vector<CalledListCopy>* called_lists{};
     const u8* called_bytes{};
     std::size_t called_next{};
+    bool run_ahead_suppressed{false};
     std::atomic<u32> called_from_copy{};
     std::atomic<u32> called_rewritten{};
     std::atomic<u32> called_past_copies{};

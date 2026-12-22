@@ -106,7 +106,11 @@ void KernelSystem::SetCPUs(std::vector<std::shared_ptr<Core::ARM_Interface>> cpu
 }
 
 void KernelSystem::SetRunningCPU(Core::ARM_Interface* cpu) {
-    if (current_process && stored_processes[current_cpu->GetID()] != current_process) {
+    if (current_cpu == cpu) {
+        return;
+    }
+    if (current_cpu && current_process &&
+        stored_processes[current_cpu->GetID()] != current_process) {
         stored_processes[current_cpu->GetID()] = current_process;
     }
     current_cpu = cpu;
@@ -237,6 +241,49 @@ void KernelSystem::SetCore1ScheduleMode(Core1ScheduleMode mode) {
 
 void KernelSystem::UpdateCore1AppCpuLimit() {
     GetThreadManager(1).UpdateAppCpuLimit();
+}
+
+void KernelSystem::PrepareForRunAheadRestore() {
+    // Clear per-session objects in reverse dependency order while keeping KernelSystem,
+    // ThreadManagers, TimerManager, and ResourceLimitList alive at stable addresses so
+    // preserved idle services retain valid KernelSystem& and TimingEventType* references.
+    // Explicitly break shared_ptr reference cycles (Process -> HandleTable -> Process from
+    // svcDuplicateHandle(CurrentProcess), Thread <-> Mutex / WaitObject, Thread -> WakeupCallback)
+    // so speculative Processes and ClientSessions are destroyed immediately and preserved idle
+    // services (e.g. y2r:u with max_sessions=1) release speculative connections before replay.
+    for (auto& tm : thread_managers) {
+        for (const auto& thread : tm->thread_list) {
+            if (!thread) {
+                continue;
+            }
+            thread->held_mutexes.clear();
+            thread->pending_mutexes.clear();
+            thread->wait_objects.clear();
+            thread->wakeup_callback.reset();
+        }
+        tm->current_thread.reset();
+        tm->ready_queue.clear();
+        tm->wakeup_callback_table.clear();
+        tm->thread_list.clear();
+    }
+    for (const auto& proc : process_list) {
+        if (proc) {
+            proc->handle_table.Clear();
+        }
+    }
+    named_ports.clear();
+    current_process.reset();
+    std::fill(stored_processes.begin(), stored_processes.end(), nullptr);
+    process_list.clear();
+    if (timer_manager) {
+        timer_manager->timer_callback_table.clear();
+    }
+    config_mem_handler.reset();
+    shared_page_handler.reset();
+    current_cpu = nullptr;
+    next_object_id = 0;
+    next_process_id = 10;
+    next_thread_id = 1;
 }
 
 template <class Archive>

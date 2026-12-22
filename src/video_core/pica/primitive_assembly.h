@@ -8,6 +8,7 @@
 #include <functional>
 #include <boost/serialization/access.hpp>
 #include <boost/serialization/array.hpp>
+#include "core/run_ahead_archive.h"
 #include "video_core/pica/output_vertex.h"
 #include "video_core/pica/regs_pipeline.h"
 
@@ -69,6 +70,19 @@ struct PrimitiveAssembler {
      */
     PipelineRegs::TriangleTopology GetTopology() const {
         return topology;
+    }
+
+    void SaveRunAhead(Core::RunAheadWriter& w) const {
+        w.WritePod(topology);
+        w.WritePod(buffer_index);
+        w.WritePod(buffer);
+        w.WritePod(strip_ready);
+        w.WritePod(winding);
+    }
+
+    bool LoadRunAhead(Core::RunAheadReader& r) {
+        return r.ReadPod(topology) && r.ReadPod(buffer_index) && r.ReadPod(buffer) &&
+               r.ReadPod(strip_ready) && r.ReadPod(winding);
     }
 
 private:

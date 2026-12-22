@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <vector>
 #include <catch2/catch_test_macros.hpp>
+#include "video_core/liveness/column_use.h"
 #include "video_core/liveness/frame_graph.h"
 #include "video_core/liveness/trust_policy.h"
 
@@ -298,6 +299,210 @@ TEST_CASE("LivenessTrustPolicy: unneeded streak, exponential distrust backoff, c
     policy.EvictStale(LivenessTrustPolicy::Thresholds::REQUIRED_UNNEEDED +
                       LivenessTrustPolicy::Thresholds::FORGET_AFTER + 1);
     CHECK(policy.KnownCount() == 0);
+}
+
+TEST_CASE("LivenessGraphSolver: separate Depth and Stencil layouts and RemoveLayout guards",
+          "[video_core][liveness]") {
+    constexpr PAddr DEPTH_BUF = 0x18300000;
+    constexpr PAddr BOT_COL = 0x18000000;
+    constexpr PAddr LEFT_COL = 0x181DF000;
+    constexpr PAddr RIGHT_COL = 0x1825F000;
+    constexpr PAddr DISP_BOT = 0x18400000;
+    constexpr PAddr DISP_LEFT = 0x18480000;
+    constexpr PAddr DISP_RIGHT = 0x18500000;
+    constexpr u32 WIDTH = 240;
+    constexpr u32 ROW_BYTES = WIDTH * 4;
+    const u32 col_layout = MemoryLayout::Make(MemoryLayout::Colour, WIDTH, 32);
+    const u32 depth_layout = MemoryLayout::Make(MemoryLayout::Depth, WIDTH, 32);
+    const u32 stencil_layout = MemoryLayout::Make(MemoryLayout::Stencil, WIDTH, 32);
+    const u32 tex_same = MemoryLayout::Make(MemoryLayout::Texture, WIDTH, 32);
+    const u32 tex_other = MemoryLayout::Make(MemoryLayout::Texture, 128, 32);
+
+    // 1. MemoryRange::SameImage & MemoryRanges::RemoveLayout invariants.
+    {
+        const MemoryRange d_range{DEPTH_BUF, DEPTH_BUF + 0x1000, depth_layout};
+        const MemoryRange s_range{DEPTH_BUF, DEPTH_BUF + 0x1000, stencil_layout};
+        const MemoryRange b_range{DEPTH_BUF, DEPTH_BUF + 0x1000, 0};
+        const MemoryRange t_same{DEPTH_BUF, DEPTH_BUF + 0x1000, tex_same};
+        const MemoryRange t_other{DEPTH_BUF, DEPTH_BUF + 0x1000, tex_other};
+
+        CHECK_FALSE(d_range.SameImage(s_range));
+        CHECK(d_range.SameImage(b_range));
+        CHECK(s_range.SameImage(b_range));
+        CHECK(d_range.SameImage(t_same));
+        CHECK(s_range.SameImage(t_same));
+        CHECK_FALSE(d_range.SameImage(t_other));
+        CHECK_FALSE(s_range.SameImage(t_other));
+
+        MemoryRanges live;
+        live.Add(d_range);
+        live.Add(s_range);
+        live.Add(b_range);
+        live.Add(t_same);
+
+        // Removing Depth layout only must keep Stencil, Bytes, and Texture intact.
+        live.RemoveLayout(d_range);
+        CHECK(live.Intersects(s_range));
+        CHECK(live.Intersects(b_range));
+        CHECK(live.Intersects(t_same));
+        // (Bytes is still present, so Intersects(d_range) is true via Bytes; verify with only D+S.)
+        MemoryRanges ds_only;
+        ds_only.Add(d_range);
+        ds_only.Add(s_range);
+        ds_only.RemoveLayout(d_range);
+        CHECK_FALSE(ds_only.Intersects(d_range));
+        CHECK(ds_only.Intersects(s_range));
+        // Full Remove cuts all layouts.
+        live.Remove(d_range);
+        CHECK(live.Empty());
+    }
+
+    auto make_draw = [&](u64 key, PAddr col, u32 first_row, u32 last_row, bool rep_col,
+                         bool rep_depth, bool rep_stencil, bool use_stencil, bool write_stencil) {
+        LivenessStep step{};
+        step.key = key;
+        step.kind = LivenessKind::Draw;
+        step.first_row = first_row;
+        step.last_row = last_row;
+        step.buffer_start = {col, DEPTH_BUF, use_stencil ? DEPTH_BUF : 0u};
+        step.row_bytes = {ROW_BYTES, ROW_BYTES, use_stencil ? ROW_BYTES : 0u};
+        step.buffer_layout = {col_layout, depth_layout, use_stencil ? stencil_layout : 0u};
+        step.writes[0] = LivenessGraphSolver::RowsOf(step, 0, first_row, last_row);
+        step.writes[1] = LivenessGraphSolver::RowsOf(step, 1, first_row, last_row);
+        step.replaces = rep_col;
+        step.renews = rep_col;
+        step.replaces_depth = rep_depth;
+        if (use_stencil && write_stencil) {
+            step.writes[2] = LivenessGraphSolver::RowsOf(step, 2, first_row, last_row);
+            step.replaces_stencil = rep_stencil;
+        }
+        if (!rep_col) {
+            step.reads.push_back(step.writes[0]);
+            step.links.push_back(LivenessLink{.how = LivenessLink::How::Rows, .buffer = 0});
+        }
+        if (!rep_depth) {
+            step.reads.push_back(step.writes[1]);
+            step.links.push_back(LivenessLink{.how = LivenessLink::How::Rows, .buffer = 1});
+        }
+        if (use_stencil && !rep_stencil) {
+            step.reads.push_back(LivenessGraphSolver::RowsOf(step, 2, first_row, last_row));
+            step.links.push_back(LivenessLink{.how = LivenessLink::How::Rows, .buffer = 2});
+        }
+        return step;
+    };
+
+    auto make_xfer = [&](u64 key, PAddr src, PAddr dst, u32 first_row, u32 last_row, bool shown) {
+        LivenessStep step{};
+        step.key = key;
+        step.kind = LivenessKind::Transfer;
+        const MemoryRange src_range{src + first_row * ROW_BYTES, src + last_row * ROW_BYTES,
+                                    col_layout};
+        step.reads.push_back(src_range);
+        step.writes[0] = MemoryRange{dst, dst + (last_row - first_row) * ROW_BYTES};
+        step.shown = shown;
+        step.is_image = true;
+        step.replaces = true;
+        return step;
+    };
+
+    const std::vector<LivenessShownPlace> shown_places{
+        LivenessShownPlace{MemoryRange{DISP_BOT, DISP_BOT + 320 * ROW_BYTES}, 1},
+        LivenessShownPlace{MemoryRange{DISP_LEFT, DISP_LEFT + 400 * ROW_BYTES}, 1},
+    };
+
+    // 2. Positive case (Nintendogs + Cats): bottom screen uses stencil on rows [96, 416),
+    // left/right eyes share DEPTH_BUF on rows [16, 416) with depth-only clear (st=0).
+    // Right eye draws & transfer must all be dropped!
+    {
+        LivenessGraphSolver solver;
+        const std::vector<LivenessStep> frame{
+            make_draw(1, BOT_COL, 96, 416, true, true, true, true, true),
+            make_draw(2, BOT_COL, 96, 416, false, false, false, true, true),
+            make_xfer(3, BOT_COL, DISP_BOT, 96, 416, true),
+            make_draw(10, LEFT_COL, 16, 416, true, true, false, false, false),
+            make_draw(11, LEFT_COL, 16, 416, false, false, false, false, false),
+            make_xfer(12, LEFT_COL, DISP_LEFT, 16, 416, true),
+            make_draw(20, RIGHT_COL, 16, 416, true, true, false, false, false),
+            make_draw(21, RIGHT_COL, 16, 416, false, false, false, false, false),
+            make_xfer(22, RIGHT_COL, DISP_RIGHT, 16, 416, false),
+        };
+        const u64 h = LivenessGraphSolver::HashSteps(frame);
+        const auto res = solver.Solve(frame, h, frame, h, shown_places);
+        REQUIRE(res.converged);
+        CHECK(FindOutcome(res.outcomes, 1)->needed);
+        CHECK(FindOutcome(res.outcomes, 2)->needed);
+        CHECK(FindOutcome(res.outcomes, 10)->needed);
+        CHECK(FindOutcome(res.outcomes, 11)->needed);
+        CHECK_FALSE(FindOutcome(res.outcomes, 20)->needed);
+        CHECK_FALSE(FindOutcome(res.outcomes, 21)->needed);
+        CHECK_FALSE(FindOutcome(res.outcomes, 22)->needed);
+    }
+
+    // 3. Rejection guard: if the left eye reads Stencil without clearing it first, and the right
+    // eye wrote Stencil, a depth-only clear in the left eye MUST NOT kill the Stencil dependency,
+    // so the right eye stencil writer stays needed.
+    {
+        LivenessGraphSolver solver;
+        const std::vector<LivenessStep> frame{
+            make_draw(10, LEFT_COL, 16, 416, true, true, false, false, false),
+            make_draw(11, LEFT_COL, 16, 416, false, false, false, true, false),
+            make_xfer(12, LEFT_COL, DISP_LEFT, 16, 416, true),
+            make_draw(20, RIGHT_COL, 16, 416, true, true, false, true, true),
+            make_xfer(22, RIGHT_COL, DISP_RIGHT, 16, 416, false),
+        };
+        const u64 h = LivenessGraphSolver::HashSteps(frame);
+        const auto res = solver.Solve(frame, h, frame, h, shown_places);
+        REQUIRE(res.converged);
+        CHECK(FindOutcome(res.outcomes, 10)->needed);
+        CHECK(FindOutcome(res.outcomes, 11)->needed);
+        CHECK(FindOutcome(res.outcomes, 20)->needed);
+        CHECK_FALSE(FindOutcome(res.outcomes, 22)->needed);
+    }
+}
+
+TEST_CASE("ColumnUseTracker: tracks depth buffer in-use columns and invalidates on whole write",
+          "[video_core][liveness]") {
+    ColumnUseTracker tracker;
+    constexpr PAddr COL = 0x18000000;
+    constexpr PAddr DEPTH = 0x18300000;
+    constexpr u32 WIDTH = 256;
+    constexpr u32 HEIGHT = 416;
+    constexpr u32 BYTES = WIDTH * HEIGHT * 4;
+    const u32 col_layout = MemoryLayout::Make(MemoryLayout::Colour, WIDTH, 32);
+    const u32 depth_layout = MemoryLayout::Make(MemoryLayout::Depth, WIDTH, 32);
+    const MemoryRange col_range{COL, COL + BYTES, col_layout};
+    const MemoryRange depth_range{DEPTH, DEPTH + BYTES, depth_layout};
+
+    constexpr u32 STRETCH = ColumnUseTracker::Thresholds::COLUMN_STRETCH;
+
+    // Frame 1: draw uses columns [0, 240) of 256-wide colour and depth buffers.
+    tracker.NoteDraw(ColumnUseTracker::DrawKey{.colour = COL,
+                                               .depth = DEPTH,
+                                               .size = (WIDTH << 16) | HEIGHT,
+                                               .formats = 3,
+                                               .right = 240,
+                                               .frame = 1},
+                     col_range, depth_range);
+    // Not yet past COLUMN_STRETCH: must return false.
+    CHECK_FALSE(tracker.ViewportSpansColumnsInUse(DEPTH, depth_layout, 0, 240.f, 1));
+
+    // Next stretch (frame = STRETCH + 2): `before` is now 240 and frame - whole_frame > STRETCH.
+    tracker.NoteDraw(ColumnUseTracker::DrawKey{.colour = COL,
+                                               .depth = DEPTH,
+                                               .size = (WIDTH << 16) | HEIGHT,
+                                               .formats = 3,
+                                               .right = 240,
+                                               .frame = STRETCH + 2},
+                     col_range, depth_range);
+    CHECK(tracker.ViewportSpansColumnsInUse(COL, col_layout, 0, 240.f, STRETCH + 2));
+    CHECK(tracker.ViewportSpansColumnsInUse(DEPTH, depth_layout, 0, 240.f, STRETCH + 2));
+    CHECK_FALSE(tracker.ViewportSpansColumnsInUse(DEPTH, depth_layout, 0, 239.f, STRETCH + 2));
+
+    // A non-draw write (e.g. MemoryFill / TextureCopy) touching DEPTH invalidates it immediately.
+    tracker.NoteWholeWrite(MemoryRange{DEPTH, DEPTH + 0x1000, 0}, STRETCH + 2);
+    CHECK_FALSE(tracker.ViewportSpansColumnsInUse(DEPTH, depth_layout, 0, 240.f, STRETCH + 2));
+    // Colour buffer at disjoint address remains unaffected.
+    CHECK(tracker.ViewportSpansColumnsInUse(COL, col_layout, 0, 240.f, STRETCH + 2));
 }
 
 } // namespace

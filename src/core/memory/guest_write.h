@@ -25,6 +25,7 @@ public:
         if (size != 0) {
             ptr = memory.GetPointer(vaddr);
             if (ptr != nullptr) {
+                memory.RecordRunAheadWritePtr(ptr, size);
                 memory.RasterizerFlushVirtualRegion(vaddr, size, mode);
             }
         }

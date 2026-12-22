@@ -193,6 +193,7 @@ DECLARE_ENUM_FLAG_OPERATORS(AccessFlag);
 class Module final {
 public:
     Module(Core::System& system_);
+    Module(Core::System& system_, Service::DeserializeTag);
     ~Module();
 
     class Interface : public ServiceFramework<Interface> {
@@ -201,6 +202,21 @@ public:
         ~Interface();
 
         std::shared_ptr<Module> GetModule() const;
+
+        bool NeedsRunAheadHostTransfer() const override {
+            return true;
+        }
+        const void* GetRunAheadModuleKey() const override {
+            return cfg.get();
+        }
+        void TransferHostStateFrom(Kernel::SessionRequestHandler& prev) override {
+            if (cfg) {
+                if (auto prev_mod = static_cast<Interface&>(prev).cfg;
+                    prev_mod && prev_mod != cfg) {
+                    cfg->MoveConfigStateFrom(*prev_mod);
+                }
+            }
+        }
 
         void UseArticClient(std::shared_ptr<Network::ArticBase::Client>& client) {
             GetModule()->artic_client = client;
@@ -644,6 +660,9 @@ public:
      * Saves the current MAC address to the filesystem
      */
     void SaveMacAddress();
+
+    /// Transfers the immutable 32 KiB CFG buffer and archive handle across Run-Ahead rollbacks.
+    void MoveConfigStateFrom(Module& other);
 
 private:
     void UpdatePreferredRegionCode();

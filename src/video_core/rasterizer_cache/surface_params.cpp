@@ -57,6 +57,68 @@ bool SurfaceParams::CanTexCopy(const SurfaceParams& texcopy_params) const {
     return FromInterval(copy_interval).GetInterval() == copy_interval;
 }
 
+std::optional<SurfaceParams::SplitTiledTexCopy> SurfaceParams::TrySplitTiledTexCopy(
+    PAddr copy_addr, u32 copy_size) const {
+    if (!is_tiled || pixel_format == PixelFormat::Invalid || type == SurfaceType::Fill ||
+        width != stride || copy_size == 0) {
+        return std::nullopt;
+    }
+    if (copy_addr < addr || copy_addr > end || copy_size > end - copy_addr) {
+        return std::nullopt;
+    }
+
+    const u32 target_level = LevelOf(copy_addr);
+    const SurfaceInterval copy_interval{copy_addr, copy_addr + copy_size};
+    if ((LevelInterval(target_level) & copy_interval) != copy_interval) {
+        return std::nullopt;
+    }
+
+    const u32 width_lod = width >> target_level;
+    const u32 height_lod = height >> target_level;
+    if (width_lod < 16 || height_lod < 16 || width_lod % 8 != 0 || height_lod % 8 != 0) {
+        return std::nullopt;
+    }
+
+    const u32 tile_bytes = BytesInPixels(64);
+    const u32 tile_row_bytes = BytesInPixels(width_lod * 8);
+    if (tile_bytes == 0 || tile_row_bytes == 0) {
+        return std::nullopt;
+    }
+
+    const u32 offset = copy_addr - mipmap_offsets[target_level];
+    if (offset % tile_bytes != 0) {
+        return std::nullopt;
+    }
+
+    const u32 row_rem = offset % tile_row_bytes;
+    if (row_rem == 0 || copy_size % tile_row_bytes != 0) {
+        return std::nullopt;
+    }
+
+    const u32 split_tx = row_rem / tile_bytes;
+    const u32 start_ty = offset / tile_row_bytes;
+    const u32 copy_tile_rows = copy_size / tile_row_bytes;
+    const u32 height_tiles = height_lod / 8;
+    if (split_tx == 0 || split_tx >= width_lod / 8 || start_ty + copy_tile_rows >= height_tiles) {
+        return std::nullopt;
+    }
+
+    const u32 split_x = split_tx * 8;
+    const u32 left_w = width_lod - split_x;
+    const u32 copy_h = copy_tile_rows * 8;
+
+    return SplitTiledTexCopy{
+        .level = target_level,
+        .copy_width = width_lod,
+        .copy_height = copy_h,
+        .src_left_strip = {split_x, height_lod - start_ty * 8, width_lod,
+                           height_lod - (start_ty + copy_tile_rows) * 8},
+        .src_right_strip = {0, height_lod - (start_ty + 1) * 8, split_x,
+                            height_lod - (start_ty + 1 + copy_tile_rows) * 8},
+        .dst_left_width = left_w,
+    };
+}
+
 void SurfaceParams::UpdateParams() {
     if (stride == 0) {
         stride = width;

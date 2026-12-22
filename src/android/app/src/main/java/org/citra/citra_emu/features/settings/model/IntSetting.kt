@@ -90,6 +90,8 @@ enum class IntSetting(
     TEXTURE_FILTER(SettingKeys.texture_filter(), CitraSettings.SECTION_RENDERER, 0),
     TEXTURE_SAMPLING(SettingKeys.texture_sampling(), CitraSettings.SECTION_RENDERER, 0),
     STAND_IN_SHADERS(SettingKeys.stand_in_shaders(), CitraSettings.SECTION_RENDERER, 1),
+    LATENCY_MODE(SettingKeys.latency_mode(), CitraSettings.SECTION_RENDERER, 0),
+    RUN_AHEAD_FRAMES(SettingKeys.run_ahead_frames(), CitraSettings.SECTION_RENDERER, 0),
     SCREEN_UPSCALING(SettingKeys.screen_upscaling(), CitraSettings.SECTION_RENDERER, 0),
     SCREEN_UPSCALING_SHARPNESS(
         SettingKeys.screen_upscaling_sharpness(),

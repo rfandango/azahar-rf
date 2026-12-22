@@ -8,6 +8,7 @@
 #include "audio_core/audio_types.h"
 #include "audio_core/hle/shared_memory.h"
 #include "common/common_types.h"
+#include "core/run_ahead_archive.h"
 
 namespace AudioCore::HLE {
 
@@ -48,6 +49,18 @@ public:
      */
     void ProcessFrame(StereoFrame16& frame);
 
+    void SaveRunAhead(Core::RunAheadWriter& w) const {
+        w.WritePod(simple_filter_enabled);
+        w.WritePod(biquad_filter_enabled);
+        simple_filter.SaveRunAhead(w);
+        biquad_filter.SaveRunAhead(w);
+    }
+
+    bool LoadRunAhead(Core::RunAheadReader& r) {
+        return r.ReadPod(simple_filter_enabled) && r.ReadPod(biquad_filter_enabled) &&
+               simple_filter.LoadRunAhead(r) && biquad_filter.LoadRunAhead(r);
+    }
+
 private:
     bool simple_filter_enabled;
     bool biquad_filter_enabled;
@@ -72,6 +85,16 @@ private:
          * @return Output sample
          */
         std::array<s16, 2> ProcessSample(const std::array<s16, 2>& x0);
+
+        void SaveRunAhead(Core::RunAheadWriter& w) const {
+            w.WritePod(a1);
+            w.WritePod(b0);
+            w.WritePod(y1);
+        }
+
+        bool LoadRunAhead(Core::RunAheadReader& r) {
+            return r.ReadPod(a1) && r.ReadPod(b0) && r.ReadPod(y1);
+        }
 
     private:
         // Configuration
@@ -100,6 +123,24 @@ private:
          * @return Output sample
          */
         std::array<s16, 2> ProcessSample(const std::array<s16, 2>& x0);
+
+        void SaveRunAhead(Core::RunAheadWriter& w) const {
+            w.WritePod(a1);
+            w.WritePod(a2);
+            w.WritePod(b0);
+            w.WritePod(b1);
+            w.WritePod(b2);
+            w.WritePod(x1);
+            w.WritePod(x2);
+            w.WritePod(y1);
+            w.WritePod(y2);
+        }
+
+        bool LoadRunAhead(Core::RunAheadReader& r) {
+            return r.ReadPod(a1) && r.ReadPod(a2) && r.ReadPod(b0) && r.ReadPod(b1) &&
+                   r.ReadPod(b2) && r.ReadPod(x1) && r.ReadPod(x2) && r.ReadPod(y1) &&
+                   r.ReadPod(y2);
+        }
 
     private:
         // Configuration

@@ -441,6 +441,9 @@ const u8* ListHandover::TakenCalledList(Memory::MemorySystem& memory, PAddr addr
         return nullptr;
     }
     called_from_copy.fetch_add(1, std::memory_order_relaxed);
+    if (run_ahead_suppressed) {
+        return copy;
+    }
     // For the log: whether the game has written to the list since it handed it over
     if (const u8* const now = memory.GetPhysicalPointer(addr);
         now != nullptr && std::memcmp(copy, now, size) != 0) {

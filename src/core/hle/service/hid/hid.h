@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 #include <boost/serialization/version.hpp>
 #include "common/bit_field.h"
@@ -18,6 +19,7 @@
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/frontend/input.h"
+#include "core/heuristics/run_ahead_policy.h"
 #include "core/hle/service/service.h"
 #include "network/artic_base/artic_base_client.h"
 
@@ -246,6 +248,24 @@ public:
 
         std::shared_ptr<Module> GetModule() const;
 
+        bool IsAlwaysActiveForRunAhead() const override {
+            return true;
+        }
+        bool NeedsRunAheadHostTransfer() const override {
+            return true;
+        }
+        const void* GetRunAheadModuleKey() const override {
+            return hid.get();
+        }
+        void TransferHostStateFrom(Kernel::SessionRequestHandler& prev) override {
+            if (hid) {
+                if (auto prev_mod = static_cast<Interface&>(prev).hid;
+                    prev_mod && prev_mod != hid) {
+                    hid->MoveInputDevicesFrom(*prev_mod);
+                }
+            }
+        }
+
     protected:
         /**
          * HID::GetIPCHandles service function
@@ -358,6 +378,18 @@ public:
     void SetInputOverride(const InputOverride& input);
     InputOverride GetInputOverride() const;
 
+    /// Samples current host buttons, raw Circle Pad, touch, and IR_RST extra inputs without
+    /// mutating emulated HID state. Used by Run-Ahead to detect input changes at frame boundaries.
+    Core::RunAheadPolicy::InputSnapshot SampleLiveHostInput();
+
+    /// Freezes (or unfreezes, when nullopt) the input fed into HID callbacks during Run-Ahead
+    /// canonical and speculative frames so the guest observes an exact deterministic snapshot.
+    void SetRunAheadFrozenInput(std::optional<Core::RunAheadPolicy::InputSnapshot> snapshot);
+
+    /// Transfers already-initialized host input device handles from a previous HID::Module
+    /// during Run-Ahead rollback to avoid recreating 20+ frontend input devices per rollback.
+    void MoveInputDevicesFrom(Module& other);
+
     // Updating period for each HID device. These empirical values are measured from a 11.2 3DS.
     static constexpr u64 pad_update_ticks = BASE_CLOCK_RATE_ARM11 / 234;
     static constexpr u64 accelerometer_update_ticks = BASE_CLOCK_RATE_ARM11 / 104;
@@ -419,6 +451,7 @@ private:
     mutable std::mutex input_override_mutex;
     InputOverride input_override;
     std::shared_ptr<Network::ArticBase::Client> artic_client;
+    std::optional<Core::RunAheadPolicy::InputSnapshot> run_ahead_frozen_input{};
 
     template <class Archive>
     void serialize(Archive& ar, const unsigned int);

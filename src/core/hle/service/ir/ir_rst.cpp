@@ -29,8 +29,8 @@ void IR_RST::serialize(Archive& ar, const unsigned int) {
     ar & next_pad_index;
     ar & raw_c_stick;
     ar & update_period;
-    // update_callback_id and input devices are set separately
-    ReloadInputDevices();
+    // update_callback_id is set in the constructor; input devices load lazily via
+    // `is_device_reload_pending{true}` unless transferred in place by `MoveInputDevicesFrom()`.
 }
 
 struct PadDataEntry {
@@ -67,8 +67,42 @@ void IR_RST::UnloadInputDevices() {
     c_stick = nullptr;
 }
 
+void IR_RST::SampleLiveExtraInput(u32& out_buttons, s16& out_c_stick_x, s16& out_c_stick_y) {
+    out_buttons = 0;
+    out_c_stick_x = 0;
+    out_c_stick_y = 0;
+    if (is_device_reload_pending.exchange(false)) {
+        LoadInputDevices();
+    }
+    if (!zl_button || !zr_button || !c_stick) {
+        return;
+    }
+    PadState st{};
+    st.zl.Assign(zl_button->GetStatus());
+    st.zr.Assign(zr_button->GetStatus());
+    out_buttons = st.hex;
+    float cx_f = 0.0f;
+    float cy_f = 0.0f;
+    std::tie(cx_f, cy_f) = c_stick->GetStatus();
+    constexpr int MAX_CSTICK_RADIUS = 0x9C;
+    out_c_stick_x = static_cast<s16>(cx_f * MAX_CSTICK_RADIUS);
+    out_c_stick_y = static_cast<s16>(cy_f * MAX_CSTICK_RADIUS);
+}
+
+void IR_RST::SetRunAheadFrozenExtraInput(u32 buttons, s16 c_stick_x, s16 c_stick_y) {
+    run_ahead_frozen_active = true;
+    run_ahead_frozen_buttons = buttons;
+    run_ahead_frozen_c_stick_x = c_stick_x;
+    run_ahead_frozen_c_stick_y = c_stick_y;
+}
+
+void IR_RST::ClearRunAheadFrozenExtraInput() {
+    run_ahead_frozen_active = false;
+}
+
 void IR_RST::UpdateCallback(std::uintptr_t user_data, s64 cycles_late) {
     SharedMem* mem = reinterpret_cast<SharedMem*>(shared_memory->GetPointer());
+    system.Memory().RecordRunAheadWritePtr(mem, sizeof(SharedMem));
 
     if (is_device_reload_pending.exchange(false))
         LoadInputDevices();
@@ -78,7 +112,21 @@ void IR_RST::UpdateCallback(std::uintptr_t user_data, s64 cycles_late) {
     PadState state;
     s16 c_stick_x, c_stick_y;
 
-    if (artic_controller.get() && artic_controller->IsReady()) {
+    if (run_ahead_frozen_active) {
+        state.hex = run_ahead_frozen_buttons & VALID_EXTRAHID_KEYS;
+        c_stick_x = run_ahead_frozen_c_stick_x;
+        c_stick_y = run_ahead_frozen_c_stick_y;
+
+        system.Movie().HandleIrRst(state, c_stick_x, c_stick_y);
+
+        if (!raw_c_stick) {
+            const HID::DirectionState direction = HID::GetStickDirectionState(c_stick_x, c_stick_y);
+            state.c_stick_up.Assign(direction.up);
+            state.c_stick_down.Assign(direction.down);
+            state.c_stick_left.Assign(direction.left);
+            state.c_stick_right.Assign(direction.right);
+        }
+    } else if (artic_controller.get() && artic_controller->IsReady()) {
         Service::HID::ArticBaseController::ControllerData data =
             artic_controller->GetControllerData();
 

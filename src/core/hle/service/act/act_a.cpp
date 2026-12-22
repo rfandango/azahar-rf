@@ -8,7 +8,7 @@
 namespace Service::ACT {
 
 ACT_A::ACT_A(std::shared_ptr<Module> act) : Module::Interface(std::move(act), "act:a") {
-    const FunctionInfo functions[] = {
+    static constexpr FunctionInfo functions[] = {
         // act:u shared commands
         // clang-format off
         {0x0001, &ACT_A::Initialize, "Initialize"},

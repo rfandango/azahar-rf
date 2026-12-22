@@ -259,11 +259,15 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
           DescriptorHeap{instance, scheduler.GetMasterSemaphore(), TEXTURE_BINDINGS<1>},
           DescriptorHeap{instance, scheduler.GetMasterSemaphore(), UTILITY_BINDINGS, 32}},
       trivial_vertex_shader{
-          instance,
-          SPIRV::GenerateTrivialVertexShader(instance.IsShaderClipDistanceSupported(), false)},
+          instance, SPIRV::GenerateTrivialVertexShader(
+                        instance.IsShaderClipDistanceSupported(), false,
+                        !instance.UseGeometryShaders() &&
+                            !instance.IsFragmentShaderBarycentricSupported())},
       wide_trivial_vertex_shader{
-          instance,
-          SPIRV::GenerateTrivialVertexShader(instance.IsShaderClipDistanceSupported(), true)} {
+          instance, SPIRV::GenerateTrivialVertexShader(
+                        instance.IsShaderClipDistanceSupported(), true,
+                        !instance.UseGeometryShaders() &&
+                            !instance.IsFragmentShaderBarycentricSupported())} {
     scheduler.RegisterOnDispatch([this] { update_queue.Flush(); });
     // Nothing waits for what the optimizer builds, so it gives way to everything else. It is
     // one thread, which this therefore runs on.
@@ -1034,6 +1038,8 @@ ExtraVSConfig PipelineCache::CalcExtraConfig(const PicaVSConfig& config) {
     res.use_geometry_shader = use_geometry_shader;
     res.sanitize_mul = profile.enable_accurate_mul;
     res.separable_shader = true;
+    res.use_tangent_basis =
+        !instance.UseGeometryShaders() && !instance.IsFragmentShaderBarycentricSupported();
     res.load_flags.fill(AttribLoadFlags::Float);
 
     for (u32 i = 0; i < config.state.used_input_vertex_attributes; i++) {

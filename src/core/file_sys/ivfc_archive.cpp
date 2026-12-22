@@ -141,7 +141,14 @@ bool IVFCFile::SetSize(const u64 size) const {
 
 IVFCFileInMemory::IVFCFileInMemory(std::vector<u8> bytes, u64 offset, u64 size,
                                    std::unique_ptr<DelayGenerator> delay_generator_)
-    : romfs_file(std::move(bytes)), data_offset(offset), data_size(size) {
+    : builtin_asset(BuiltInRomFS::None), romfs_file(std::move(bytes)), data_offset(offset),
+      data_size(size) {
+    delay_generator = std::move(delay_generator_);
+}
+
+IVFCFileInMemory::IVFCFileInMemory(BuiltInRomFS asset, u64 offset, u64 size,
+                                   std::unique_ptr<DelayGenerator> delay_generator_)
+    : builtin_asset(asset), data_offset(offset), data_size(size) {
     delay_generator = std::move(delay_generator_);
 }
 
@@ -150,7 +157,10 @@ ResultVal<std::size_t> IVFCFileInMemory::Read(const u64 offset, const std::size_
     LOG_TRACE(Service_FS, "called offset={}, length={}", offset, length);
     std::size_t read_length = (std::size_t)std::min((u64)length, data_size - offset);
 
-    std::memcpy(buffer, romfs_file.data() + data_offset + offset, read_length);
+    const u8* const src = builtin_asset != BuiltInRomFS::None
+                              ? GetBuiltInRomFSSpan(builtin_asset).data()
+                              : romfs_file.data();
+    std::memcpy(buffer, src + data_offset + offset, read_length);
     return read_length;
 }
 
