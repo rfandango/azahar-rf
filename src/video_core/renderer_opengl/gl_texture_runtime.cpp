@@ -359,6 +359,11 @@ bool TextureRuntime::BlitTextures(Surface& source, Surface& dest,
 void TextureRuntime::GenerateMipmaps(Surface& surface) {
     const DebugScope scope(*this, Common::Vec4f{}, "TextureRuntime::GenerateMipmaps");
 
+    const bool compressed = surface.IsCustom() && VideoCore::IsCustomFormatCompressed(surface.custom_format);
+    if (compressed && surface.Handle(1) == surface.Handle(0)) {
+        return;
+    }
+
     OpenGLState state = OpenGLState::GetCurState();
 
     const auto generate = [&](u32 index) {
@@ -370,7 +375,7 @@ void TextureRuntime::GenerateMipmaps(Surface& surface) {
     };
 
     generate(1);
-    if (surface.HasNormalMap()) {
+    if (surface.HasNormalMap() && !compressed) {
         generate(2);
     }
 }
@@ -415,7 +420,11 @@ Surface::Surface(TextureRuntime& runtime_, const VideoCore::SurfaceBase& surface
     material = mat;
 
     textures[0] = MakeHandle(target, mat->width, mat->height, levels, 1, tuple, DebugName(false));
-    if (!res_scale.IsNative()) {
+    // Sample authored compressed levels directly. Legacy packs that generate levels need
+    // the filter to write the base to an uncompressed image first.
+    if (!res_scale.IsNative() &&
+        (!VideoCore::IsCustomFormatCompressed(mat->format) ||
+         True(flags & SurfaceFlagBits::GenerateCustomMipmaps))) {
         textures[1] = MakeHandle(target, mat->width, mat->height, levels, 1, DEFAULT_TUPLE,
                                  DebugName(true, true));
     }
@@ -513,15 +522,17 @@ void Surface::UploadCustom(const VideoCore::Material* material, u32 level) {
     upload(0, color);
 
     const VideoCore::TextureBlit blit = {
+        .src_level = level,
+        .dst_level = level,
         .src_rect = filter_rect,
         .dst_rect = filter_rect,
     };
-    if (!res_scale.IsNative() && !runtime->blit_helper.Filter(*this, blit)) {
+    if (textures[1].handle && (level != 0 || !runtime->blit_helper.Filter(*this, blit))) {
         BlitScale(blit, true);
     }
     for (u32 i = 1; i < VideoCore::MAX_MAPS; i++) {
         const auto texture = material->textures[i];
-        if (!texture) {
+        if (!texture || !textures[i + 1].handle) {
             continue;
         }
         upload(i + 1, texture);
@@ -639,6 +650,11 @@ void Surface::Attach(GLenum target, u32 level, u32 layer, u32 handle) {
 }
 
 void Surface::ScaleUp(Common::ResolutionScale new_scale, u8 new_sample_count) {
+    // Keep the pack's allocation. Its compressed base cannot be blitted from a read FBO.
+    if (IsCustom() && VideoCore::IsCustomFormatCompressed(custom_format)) {
+        return;
+    }
+
     const DebugScope scope(*runtime, Common::Vec4f{},
                            "Surface::ScaleUp (NewScale:{} NewSamples:{})", new_scale,
                            new_sample_count);
