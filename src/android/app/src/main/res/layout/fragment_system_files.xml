@@ -111,6 +111,14 @@
                 android:enabled="false"
                 android:text="@string/start" />
 
+            <Button
+                android:id="@+id/button_home_menu_shortcut"
+                style="@style/Widget.Material3.Button.TonalButton"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:enabled="false"
+                android:text="@string/create_shortcut" />
+
             <androidx.constraintlayout.widget.ConstraintLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"

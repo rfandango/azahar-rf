@@ -345,6 +345,9 @@ object GameHelper {
         if (parcelable != null) return parcelable
 
         val uri = getLaunchUri(intent) ?: return null
+        if (uri.scheme == HomeMenuShortcut.SCHEME) {
+            return HomeMenuShortcut.getGame(context, uri)
+        }
         return try {
             if (BuildUtil.isGooglePlayBuild || uri.toString().startsWith("!")) {
                 getGame(

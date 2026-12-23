@@ -16,6 +16,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.RadioButton
 import android.widget.RadioGroup
+import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.core.content.ContextCompat
 import androidx.core.text.HtmlCompat
@@ -41,6 +42,7 @@ import org.citra.citra_emu.databinding.FragmentSystemFilesBinding
 import org.citra.citra_emu.features.settings.SettingKeys
 import org.citra.citra_emu.features.settings.model.CitraSettings
 import org.citra.citra_emu.model.Game
+import org.citra.citra_emu.utils.HomeMenuShortcut
 import org.citra.citra_emu.utils.SystemSaveGame
 import org.citra.citra_emu.viewmodel.GamesViewModel
 import org.citra.citra_emu.viewmodel.HomeViewModel
@@ -336,6 +338,17 @@ class SystemFilesFragment : Fragment() {
             val action = HomeNavigationDirections.actionGlobalEmulationActivity(menu)
             binding.root.findNavController().navigate(action)
         }
+        binding.buttonHomeMenuShortcut.setOnClickListener {
+            val regionEntries = resources.getStringArray(R.array.systemFileRegions)
+            val index = regionEntries.indexOf(binding.dropdownSystemRegionStart.text.toString())
+            if (!HomeMenuShortcut.requestPin(requireContext(), regionValues[index])) {
+                Toast.makeText(
+                    requireContext(),
+                    R.string.shortcut_not_supported,
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
     }
 
     private fun populateHomeMenuOptions() {
@@ -351,6 +364,7 @@ class SystemFilesFragment : Fragment() {
         if (availableMenus.isNotEmpty()) {
             binding.systemRegionStart.isEnabled = true
             binding.buttonStartHomeMenu.isEnabled = true
+            binding.buttonHomeMenuShortcut.isEnabled = true
 
             binding.dropdownSystemRegionStart.setAdapter(
                 ArrayAdapter(
