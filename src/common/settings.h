@@ -155,6 +155,9 @@ enum class TextureSampling : u32 {
     GameControlled = 0,
     NearestNeighbor = 1,
     Linear = 2,
+    /// Game controlled, but textures from the game's data drawn in screen space (UI, HUD, text)
+    /// are sampled at their texels' centres. See Pica::Shader::TextureConfig::nearest_for_ui.
+    NearestNeighborUi = 3,
 };
 
 /// What becomes of a draw whose shaders are still being compiled in the background (Vulkan)

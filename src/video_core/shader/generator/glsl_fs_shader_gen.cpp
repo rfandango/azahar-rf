@@ -1852,11 +1852,38 @@ void FragmentModule::DefineTexUnitSampler(u32 texture_unit) {
         return "tc";
     };
 
+    // Nearest Neighbor (UI Only): in a flat draw (gl_FragCoord.w the same over the triangle) of
+    // a texture drawn at most 2.5 times its size the coordinate is put at its texel's centre, where
+    // linear filtering gives that texel alone; the level of detail is still worked out from the
+    // coordinate as it was. (Pica::Shader::TextureConfig::nearest_for_ui)
+    const auto nearest_for_ui = [&](const std::string& tc) {
+        if (((config.texture.nearest_for_ui >> texture_unit) & 1) == 0) {
+            return;
+        }
+        const std::string lod =
+            ((config.texture.single_level >> texture_unit) & 1) != 0
+                ? std::string{"0.0"}
+                : fmt::format("getLod({0} * ui_size) + tex_lod_bias[{1}]", tc, texture_unit);
+        out += fmt::format(R"(
+            float ui_w = gl_FragCoord.w;
+            vec2 ui_size = vec2(textureSize(tex{0}, 0));
+            vec2 ui_d = max(abs(dFdx({1} * ui_size)), abs(dFdy({1} * ui_size)));
+            float ui_texels = max(ui_d.x, ui_d.y);
+            if (fwidth(ui_w) <= abs(ui_w) * 1e-5 && ui_texels > 0.4{3}) {{
+                return textureLod(tex{0}, (floor({1} * ui_size) + 0.5) / ui_size, {2});
+            }}
+            )",
+                           texture_unit, tc, lod,
+                           config.texture.nearest_for_ui_depth_tested ? " && abs(ui_w - 1.0) < 1e-4"
+                                                                      : "");
+    };
+
     switch (texture_unit) {
     case 0:
         switch (config.texture.texture0_type) {
         case TexturingRegs::TextureConfig::Texture2D: {
             const std::string tc = coord_of("texcoord0");
+            nearest_for_ui(tc);
             if (config.texture.single_level & 1u) {
                 out += fmt::format("return textureLod(tex0, {}, 0.0);", tc);
             } else if (config.texture.hardware_lod) {
@@ -1896,6 +1923,7 @@ void FragmentModule::DefineTexUnitSampler(u32 texture_unit) {
         break;
     case 1: {
         const std::string tc = coord_of("texcoord1");
+        nearest_for_ui(tc);
         if (config.texture.single_level & 2u) {
             out += fmt::format("return textureLod(tex1, {}, 0.0);", tc);
         } else if (config.texture.hardware_lod) {
@@ -1910,6 +1938,7 @@ void FragmentModule::DefineTexUnitSampler(u32 texture_unit) {
     case 2: {
         const std::string tc =
             coord_of(config.texture.texture2_use_coord1 ? "texcoord1" : "texcoord2");
+        nearest_for_ui(tc);
         if (config.texture.single_level & 4u) {
             out += fmt::format("return textureLod(tex2, {}, 0.0);", tc);
         } else if (config.texture.hardware_lod) {

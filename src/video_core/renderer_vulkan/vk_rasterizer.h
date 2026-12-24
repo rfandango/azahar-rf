@@ -130,6 +130,13 @@ private:
     void NoteTexelSteppedUnits(u32 units);
     void NoteNativeBlurTarget(u32 units);
 
+    /// Nearest Neighbor (UI Only): whether the texture at addr has been cut out by an alpha test
+    /// whose threshold changed from one draw to another (an animated cutout, which stays smooth)
+    bool AnimatedCutout(PAddr addr, bool alpha_cuts, u32 ref);
+    /// The threshold each texture was last cut out with, and the textures whose threshold changed
+    std::unordered_map<PAddr, u8> ui_alpha_refs;
+    std::unordered_set<PAddr> ui_animated_cutouts;
+
     /// A bit for each texture unit of the draw whose surface has its rows from the top (an ETC1
     /// texture kept in its blocks), set by SyncTextureUnits for the fragment shader's choice
     u32 rows_from_top{};

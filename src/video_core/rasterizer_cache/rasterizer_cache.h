@@ -761,6 +761,7 @@ typename T::Sampler& RasterizerCache<T>::GetSampler(
         }
         switch (Settings::values.texture_sampling.GetValue()) {
         case Settings::TextureSampling::GameControlled:
+        case Settings::TextureSampling::NearestNeighborUi: // (done by the fragment shader)
             return filter;
         case Settings::TextureSampling::NearestNeighbor:
             return TextureFilter::Nearest;

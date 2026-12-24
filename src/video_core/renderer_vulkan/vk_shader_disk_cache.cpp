@@ -477,6 +477,8 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
     fs_config.framebuffer.depth_from_viewport.Assign(depth_from_viewport);
     // Which units' textures have their rows from the top is known only from the surfaces bound
     fs_config.texture.rows_from_top.Assign(rows_from_top);
+    fs_config.texture.nearest_for_ui.Assign((rows_from_top >> 3) & 7);
+    fs_config.texture.nearest_for_ui_depth_tested.Assign((rows_from_top >> 6) & 1);
     // Which units read the colour target at the fragment's own pixel is known only from the draw
     fs_config.texture.own_pixel.Assign(own_pixel);
     // A scissor that keeps what is inside a rectangle is the host's own scissor test, which

@@ -1918,6 +1918,22 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed, const VideoCore::D
     return succeeded;
 }
 
+bool RasterizerVulkan::AnimatedCutout(PAddr addr, bool alpha_cuts, u32 ref) {
+    if (alpha_cuts) {
+        if (ui_alpha_refs.size() > 4096) {
+            ui_alpha_refs.clear();
+        }
+        const auto [it, first] = ui_alpha_refs.try_emplace(addr, static_cast<u8>(ref));
+        if (!first && it->second != ref) {
+            it->second = static_cast<u8>(ref);
+            if (ui_animated_cutouts.size() < 1024) {
+                ui_animated_cutouts.insert(addr);
+            }
+        }
+    }
+    return ui_animated_cutouts.contains(addr);
+}
+
 void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
                                         const Common::Rectangle<u32>& draw_rect,
                                         bool overwrites_color, u32 own_pixel_units,
@@ -1933,6 +1949,21 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
         !pipeline_info.state.blending.alpha_blend_emulation;
 
     const auto pica_textures = regs.texturing.GetTextures();
+    // Nearest Neighbor (UI Only): a texture that an alpha test cuts a shape out of with a threshold
+    // that changes from draw to draw (Captain Toad's squares and circle, Miitopia's transitions)
+    // stays smooth, or the moving edge follows the console's pixels. A fixed threshold, as icons
+    // and logos are cut out with (most often 0x80), is no reason.
+    const auto& alpha_test = regs.framebuffer.output_merger.alpha_test;
+    const bool alpha_cuts =
+        alpha_test.enable &&
+        alpha_test.func != Pica::FramebufferRegs::CompareFunc::Always &&
+        alpha_test.func != Pica::FramebufferRegs::CompareFunc::Never && alpha_test.ref != 0;
+    // A draw tested against the depth of the scene counts as UI only where its w is 1 (FSConfig's
+    // nearest_for_ui_depth_tested)
+    const auto& output_merger = regs.framebuffer.output_merger;
+    const bool depth_tested =
+        output_merger.depth_test_enable &&
+        output_merger.depth_test_func != Pica::FramebufferRegs::CompareFunc::Always;
     rows_from_top = 0;
     own_pixel = 0;
     draw_reads.clear();
@@ -2065,8 +2096,13 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
         // The fragment shader works the level of detail out from the size of the host texture,
         // which it is told instead of asking the texture for it at every fragment
         const auto extent = surface.RealExtent();
+        // (zw: its size on the console times the framebuffer's resolution factor, for Nearest
+        // Neighbor (UI Only): a texel per pixel of the console is 1 in the shader)
+        const f32 fb_scale = framebuffer ? framebuffer->Scale().Factor() : 1.f;
         const Common::Vec4f tex_size{static_cast<f32>(extent.width),
-                                     static_cast<f32>(extent.height), 0.f, 0.f};
+                                     static_cast<f32>(extent.height),
+                                     static_cast<f32>(texture.config.width.Value()) * fb_scale,
+                                     static_cast<f32>(texture.config.height.Value()) * fb_scale};
         if (fs_data.tex_size[texture_index] != tex_size) {
             fs_data.tex_size[texture_index] = tex_size;
             fs_data_dirty = true;
@@ -2097,6 +2133,19 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
             // for this unit (FSConfig's rows_from_top)
             rows_from_top |= 1u << texture_index;
         }
+        if (Settings::values.texture_sampling.GetValue() ==
+                Settings::TextureSampling::NearestNeighborUi &&
+            False(surface.flags & VideoCore::SurfaceFlagBits::RenderTarget) &&
+            surface.res_scale.IsNative() &&
+            !AnimatedCutout(surface.addr, alpha_cuts, alpha_test.ref)) {
+            // (From the game's data: what the GPU made, a render target or a copy of one, has
+            // the resolution's scale. Full-screen effects drawn by the game stay smooth.)
+            // Carried in bits 3 to 5 beside rows_from_top (FSConfig's nearest_for_ui)
+            rows_from_top |= 8u << texture_index;
+            if (depth_tested) {
+                rows_from_top |= 64u;
+            }
+        }
         if (swapped_color_view && surface_view == swapped_color_view) {
             // Another unit samples the colour target as well
             texture_view = swapped_sample_view;
@@ -2112,7 +2161,8 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer,
                 vk::Image averaged_image{};
                 texture_view = runtime.AveragedSampleView(surface, averaged_image);
                 const Common::Vec4f averaged_size{static_cast<f32>(surface.width),
-                                                  static_cast<f32>(surface.height), 0.f, 0.f};
+                                                  static_cast<f32>(surface.height),
+                                                  tex_size.z, tex_size.w};
                 if (fs_data.tex_size[texture_index] != averaged_size) {
                     fs_data.tex_size[texture_index] = averaged_size;
                     fs_data_dirty = true;

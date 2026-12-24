@@ -965,6 +965,7 @@
     <!-- Texture Sampling names -->
     <string name="game_controlled">Game Controlled</string>
     <string name="nearest_neighbor">Nearest Neighbor</string>
+    <string name="nearest_neighbor_ui">Nearest Neighbor (UI Only)</string>
     <string name="linear">Linear</string>
 
     <!-- Sound output modes -->
