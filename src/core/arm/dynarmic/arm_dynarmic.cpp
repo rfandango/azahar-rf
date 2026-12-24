@@ -476,6 +476,10 @@ void ARM_Dynarmic::Run() {
     if (break_flag) [[unlikely]] {
         return;
     }
+    if (!forgotten_jits.empty()) [[unlikely]] {
+        std::erase_if(forgotten_jits,
+                      [this](const auto& forgotten) { return forgotten.get() != jit; });
+    }
 
 #ifdef CITRA_ENABLE_TRACE_MARKERS
     cb->timing = cb->run_calls % DynarmicUserCallbacks::TIMED_RUNS == 0;
@@ -751,6 +755,18 @@ void ARM_Dynarmic::SetPageTable(const std::shared_ptr<Memory::PageTable>& page_t
     jit = new_jit.get();
     LoadContext(ctx);
     jits.emplace(current_page_table, std::move(new_jit));
+}
+
+void ARM_Dynarmic::ForgetPageTable(const std::shared_ptr<Memory::PageTable>& page_table) {
+    // Each recompiler keeps its process's page table and reserves tens of gigabytes of address
+    // space: kept for every process that ever ran, a few titles started from the HOME Menu used
+    // up all of it
+    const auto iter = jits.find(page_table);
+    if (iter == jits.end()) {
+        return;
+    }
+    forgotten_jits.push_back(std::move(iter->second));
+    jits.erase(iter);
 }
 
 bool ARM_Dynarmic::SyncRunAheadJitMode(bool enable) {

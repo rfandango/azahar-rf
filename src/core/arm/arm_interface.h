@@ -118,6 +118,10 @@ public:
     /// Notify CPU emulation that page tables have changed
     virtual void SetPageTable(const std::shared_ptr<Memory::PageTable>& page_table) = 0;
 
+    /// Notify CPU emulation that a page table is gone with its process, so that what was kept
+    /// for it can go too
+    virtual void ForgetPageTable(const std::shared_ptr<Memory::PageTable>& /*page_table*/) {}
+
     /// Rebuilds JIT state if Run-Ahead was toggled on/off live while a game is already running so
     /// fastmem fallback blocks never bypass AddressSpaceView write protection.
     /// Returns true if an active JIT instance was rebuilt and needs a warm-up frame.

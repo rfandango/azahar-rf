@@ -6,6 +6,7 @@
 
 #include <map>
 #include <memory>
+#include <vector>
 #include <dynarmic/interface/A32/a32.h>
 #include "common/common_types.h"
 #include "core/arm/arm_interface.h"
@@ -58,6 +59,7 @@ public:
     void DumpRecompiledCode(std::FILE* out) const override;
     void ClearExclusiveState() override;
     void SetPageTable(const std::shared_ptr<Memory::PageTable>& page_table) override;
+    void ForgetPageTable(const std::shared_ptr<Memory::PageTable>& page_table) override;
     bool SyncRunAheadJitMode(bool enable) override;
 
     bool HasSingleInstructionBreakAccuracy() override {
@@ -89,6 +91,9 @@ private:
     Dynarmic::A32::Jit* jit = nullptr;
     std::shared_ptr<Memory::PageTable> current_page_table = nullptr;
     std::map<std::shared_ptr<Memory::PageTable>, std::unique_ptr<Dynarmic::A32::Jit>> jits;
+    /// Recompilers of processes that are gone. One may still be running the call that ended its
+    /// process, so they are freed when the core runs again.
+    std::vector<std::unique_ptr<Dynarmic::A32::Jit>> forgotten_jits;
 };
 
 } // namespace Core

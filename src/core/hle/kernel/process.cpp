@@ -134,6 +134,17 @@ void KernelSystem::TerminateProcess(std::shared_ptr<Process> process) {
 
     process->Exit();
     std::erase(process_list, process);
+
+    // Its handles are closed as it ends, as the console's kernel does. One to itself kept it, and
+    // the memory freed with it, until the emulation ended: the next application started from
+    // the HOME Menu then ran out of memory ("exceeds limit": A Link Between Worlds after
+    // Majora's Mask jumped to 0). So did a core that last ran one of its threads, and none since.
+    process->handle_table.Clear();
+    for (auto& stored : stored_processes) {
+        if (stored == process) {
+            stored = nullptr;
+        }
+    }
 }
 
 void Process::ParseKernelCaps(const u32* kernel_caps, std::size_t len) {
@@ -714,6 +725,9 @@ Kernel::Process::~Process() {
 
     FreeAllMemory();
     kernel.memory.UnregisterPageTable(vm_manager.page_table);
+    for (u32 i = 0; i < Core::GetNumCores(); i++) {
+        Core::GetCore(i).ForgetPageTable(vm_manager.page_table);
+    }
 }
 
 std::shared_ptr<Process> KernelSystem::GetProcessById(u32 process_id) const {
