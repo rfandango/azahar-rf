@@ -23,6 +23,9 @@ import org.citra.citra_emu.model.GameInfo
 object GameHelper {
     const val KEY_GAMES = "Games"
 
+    /** Set in the ID of a system title made for the New 3DS */
+    private const val NEW_3DS_TITLE_ID_FLAG = 0x20000000L
+
     private const val UPDATE_TITLES_REL_PATH =
         "sdmc/Nintendo 3DS/00000000000000000000000000000000/" +
             "00000000000000000000000000000000/title/0004000e"
@@ -333,6 +336,27 @@ object GameHelper {
         }
 
         return newGame
+    }
+
+    /**
+     * Takes out what the library would show twice: the file of a title that is installed as well,
+     * and, of a system title installed for both console models, the version for the other one (as
+     * the HOME Menu's list does, see RemoveOtherModelVersions).
+     *
+     * Versions for other regions are titles of their own, with IDs of their own, and stay.
+     */
+    fun withoutDuplicates(games: List<Game>, isNew3ds: Boolean): List<Game> {
+        val installed = games.filter { it.isInstalled && it.valid && it.titleId != 0L }
+            .mapTo(HashSet()) { it.titleId }
+        return games.filterNot {
+            if (it.isInstalled) {
+                val isForNew3ds = (it.titleId and NEW_3DS_TITLE_ID_FLAG) != 0L
+                it.isSystemTitle && isForNew3ds != isNew3ds &&
+                    installed.contains(it.titleId xor NEW_3DS_TITLE_ID_FLAG)
+            } else {
+                installed.contains(it.titleId)
+            }
+        }
     }
 
     fun getGameFromIntent(context: Context, intent: Intent): Game? {

@@ -12,6 +12,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.citra.citra_emu.features.settings.model.BooleanSetting
+import org.citra.citra_emu.features.settings.model.CitraSettings
 import org.citra.citra_emu.model.Game
 import org.citra.citra_emu.utils.GameHelper
 import org.citra.citra_emu.utils.GameMetadataCache
@@ -49,8 +51,18 @@ class GamesViewModel : ViewModel() {
         }
     }
 
+    // All that was found, of which the list shows a part
+    private var foundGames = emptyList<Game>()
+
     fun setGames(games: List<Game>) {
-        val sortedList = games.sortedWith(
+        foundGames = games
+        updateShownGames()
+    }
+
+    /** Also to be called when the settings can have changed: the console model is among them. */
+    fun updateShownGames() {
+        val isNew3ds = CitraSettings.activeSettings.get(BooleanSetting.NEW_3DS)
+        val sortedList = GameHelper.withoutDuplicates(foundGames, isNew3ds).sortedWith(
             compareBy(
                 { it.title.lowercase(Locale.getDefault()) },
                 { it.path }

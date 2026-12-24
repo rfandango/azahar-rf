@@ -238,6 +238,7 @@ class GamesFragment : Fragment() {
 
     override fun onResume() {
         super.onResume()
+        gamesViewModel.updateShownGames()
 
         // A newer release on GitHub, looked for once a process: one found is shown at once, and
         // the home list's Check For Updates shows it again

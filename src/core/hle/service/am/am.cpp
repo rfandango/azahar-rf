@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstring>
 #include <optional>
+#include <unordered_set>
 #include <cryptopp/aes.h>
 #include <cryptopp/modes.h>
 #include <fmt/format.h>
@@ -2019,6 +2020,14 @@ void Module::ScanForTitles(Service::FS::MediaType media_type) {
     }
 }
 
+void RemoveOtherModelVersions(std::vector<u64_le>& title_ids, bool is_new_3ds) {
+    const std::unordered_set<u64> installed(title_ids.begin(), title_ids.end());
+    std::erase_if(title_ids, [&](u64 title_id) {
+        const bool for_new_3ds = (title_id & NEW_3DS_TITLE_ID_FLAG) != 0;
+        return for_new_3ds != is_new_3ds && installed.contains(title_id ^ NEW_3DS_TITLE_ID_FLAG);
+    });
+}
+
 void Module::ScanForTitlesImpl(Service::FS::MediaType media_type) {
     if (static_cast<u32>(media_type) >= am_title_list.size()) {
         LOG_ERROR(Service_AM, "Invalid media type {}", media_type);
@@ -2088,6 +2097,13 @@ void Module::ScanForTitlesImpl(Service::FS::MediaType media_type) {
                 }
             }
         }
+    }
+
+    // A console has the system titles of its own model only. Here those of both can be installed,
+    // and the HOME Menu showed Health & Safety and Face Raiders twice.
+    if (media_type == FS::MediaType::NAND) {
+        RemoveOtherModelVersions(am_title_list[static_cast<u32>(media_type)],
+                                 Settings::values.is_new_3ds.GetValue());
     }
 
     LOG_DEBUG(Service_AM, "Finished title scan for media_type={}", static_cast<int>(media_type));

@@ -125,6 +125,15 @@ constexpr std::size_t TITLE_ID_VALID_LENGTH = 16;
 
 constexpr u64 TWL_TITLE_ID_FLAG = 0x0000800000000000ULL;
 
+// Set in the title ID of a system title made for the New 3DS, whose Old 3DS version has the same
+// ID without it
+constexpr u64 NEW_3DS_TITLE_ID_FLAG = 0x0000000020000000ULL;
+
+/// Takes the titles made for the other console model out of a list of system titles: of two
+/// versions of the same title only the one for this model stays. A title that is there in one
+/// version only stays whichever it is.
+void RemoveOtherModelVersions(std::vector<u64_le>& title_ids, bool is_new_3ds);
+
 // Progress callback for InstallCIA, receives bytes written and total bytes
 using ProgressCallback = void(std::size_t, std::size_t);
 

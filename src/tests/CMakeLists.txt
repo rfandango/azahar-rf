@@ -9,6 +9,7 @@ add_executable(tests
     core/file_sys/cia_install.cpp
     core/file_sys/path_parser.cpp
     core/hle/kernel/hle_ipc.cpp
+    core/hle/service/am.cpp
     core/memory/gpu_guard.cpp
     core/memory/memory.cpp
     core/run_ahead_policy.cpp
