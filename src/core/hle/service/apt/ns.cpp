@@ -16,7 +16,7 @@ std::shared_ptr<Kernel::Process> LaunchTitle(Core::System& system, FS::MediaType
     if (media_type == FS::MediaType::GameCard) {
         path = system.GetCartridge();
     } else {
-        path = AM::GetTitleContentPath(media_type, title_id);
+        path = AM::GetTitleLaunchPath(media_type, title_id);
     }
 
     auto loader = Loader::GetLoader(path);
@@ -74,7 +74,7 @@ void RebootToTitle(Core::System& system, FS::MediaType media_type, u64 title_id,
     if (media_type == FS::MediaType::GameCard) {
         new_path = system.GetCartridge();
     } else {
-        new_path = AM::GetTitleContentPath(media_type, title_id);
+        new_path = AM::GetTitleLaunchPath(media_type, title_id);
     }
 
     if (new_path.empty() || !FileUtil::Exists(new_path)) {

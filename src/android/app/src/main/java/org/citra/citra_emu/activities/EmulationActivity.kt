@@ -134,6 +134,7 @@ class EmulationActivity : AppCompatActivity() {
         val game = processGame
 
         loadGameSettings(game)
+        GameHelper.shareLibraryWithHomeMenu()
 
         secondaryDisplayManager = SecondaryDisplay(this)
         secondaryDisplayManager.updateDisplay()

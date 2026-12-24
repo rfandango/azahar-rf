@@ -9,6 +9,7 @@
 #include <functional>
 #include <future>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -548,6 +549,19 @@ std::unique_ptr<FileUtil::IOFileBase> GetTitleContent(Service::FS::MediaType med
  */
 std::string GetTitleContentPath(FS::MediaType media_type, u64 tid, std::size_t index = 0,
                                 bool update = false);
+
+/**
+ * Sets the game card images of the frontend's game list, by title ID. They are listed as titles of
+ * the SD card where the title is not installed, so that the HOME Menu shows and starts them.
+ * Nothing is installed for it, and no other function gives out the path of an image: what installs
+ * or deletes a title never gets to see it.
+ */
+void SetLibraryTitles(std::map<u64, std::string> titles);
+
+/**
+ * Get the path to start a title from: its installed content, or else its image in the game list.
+ */
+std::string GetTitleLaunchPath(FS::MediaType media_type, u64 tid);
 
 /**
  * Get the folder for a title's installed content.

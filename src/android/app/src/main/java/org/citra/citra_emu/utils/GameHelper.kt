@@ -31,6 +31,8 @@ object GameHelper {
     @Volatile
     var cachedGameList = mutableListOf<Game>()
 
+    private const val APPLICATION_TITLE_ID_HIGH = 0x00040000L
+
     private val scanLock = Any()
     private lateinit var preferences: SharedPreferences
 
@@ -129,6 +131,22 @@ object GameHelper {
                 "($cacheHits cached, $parsedCount parsed, $removedCount removed) in $elapsedMs ms"
         )
         return games.toList()
+    }
+
+    /**
+     * Gives the emulation the games of the library for the HOME Menu to show. Taken from the last
+     * scan, for a shortcut starts the emulation without one.
+     */
+    fun shareLibraryWithHomeMenu() {
+        val encrypted = CitraApplication.appContext.getString(R.string.unsupported_encrypted)
+        val games = GameMetadataCache.loadInitialGames().filter {
+            it.valid && !it.isInstalled && it.isInsertable && it.regions != encrypted &&
+                (it.titleId ushr 32) == APPLICATION_TITLE_ID_HIGH
+        }
+        NativeLibrary.setLibraryTitles(
+            games.map { it.titleId }.toLongArray(),
+            games.map { it.path }.toTypedArray()
+        )
     }
 
     private fun updateStampFor(titleId: Long, updateStamps: Map<Long, Long>): Long {

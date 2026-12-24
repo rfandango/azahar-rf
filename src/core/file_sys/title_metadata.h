@@ -85,6 +85,9 @@ public:
 
 #pragma pack(pop)
 
+    /// Metadata of a title that has none, such as a game card image: its ID and one content.
+    static TitleMetadata MakeForImage(u64 title_id, u64 size);
+
     Loader::ResultStatus Load(const std::string& file_path);
     Loader::ResultStatus Load(std::span<const u8> file_data, std::size_t offset = 0);
     Loader::ResultStatus Save(const std::string& file_path);

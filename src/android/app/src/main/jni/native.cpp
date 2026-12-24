@@ -879,6 +879,22 @@ void Java_org_citra_citra_1emu_NativeLibrary_setUserDirectory(JNIEnv* env,
     FileUtil::SetCurrentDir(GetJString(env, j_directory));
 }
 
+void Java_org_citra_citra_1emu_NativeLibrary_setLibraryTitles(JNIEnv* env,
+                                                              [[maybe_unused]] jobject obj,
+                                                              jlongArray title_ids,
+                                                              jobjectArray paths) {
+    std::map<u64, std::string> titles;
+    const jsize count = env->GetArrayLength(title_ids);
+    jlong* const ids = env->GetLongArrayElements(title_ids, nullptr);
+    for (jsize i = 0; i < count; ++i) {
+        const auto path = static_cast<jstring>(env->GetObjectArrayElement(paths, i));
+        titles.emplace(static_cast<u64>(ids[i]), GetJString(env, path));
+        env->DeleteLocalRef(path);
+    }
+    env->ReleaseLongArrayElements(title_ids, ids, JNI_ABORT);
+    Service::AM::SetLibraryTitles(std::move(titles));
+}
+
 jobjectArray Java_org_citra_citra_1emu_NativeLibrary_getInstalledGamePathsImpl(
     JNIEnv* env, [[maybe_unused]] jclass clazz) {
     std::vector<std::string> games;

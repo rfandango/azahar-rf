@@ -305,6 +305,11 @@ object NativeLibrary {
 
     external fun getHomeMenuPath(region: Int): String
 
+    /**
+     * Sets the game card images that the HOME Menu shows and starts as if they were installed.
+     */
+    external fun setLibraryTitles(titleIds: LongArray, paths: Array<String>)
+
     external fun getSystemTitleIds(systemType: Int, region: Int): LongArray
 
     external fun areSystemTitlesInstalled(): BooleanArray

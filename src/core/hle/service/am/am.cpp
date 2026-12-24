@@ -54,6 +54,10 @@ SERVICE_CONSTRUCT_DESERIALIZE_IMPL(Service::AM::Module)
 
 namespace Service::AM {
 
+/// The game card images of the frontend's game list, by title ID
+static std::mutex library_titles_mutex;
+static std::map<u64, std::string> library_titles;
+
 constexpr u16 PLATFORM_CTR = 0x0004;
 constexpr u16 CATEGORY_SYSTEM = 0x0010;
 constexpr u16 CATEGORY_DLP = 0x0001;
@@ -1771,6 +1775,21 @@ std::string GetTicketPath(u64 title_id, u64 ticket_id) {
     return GetTicketDirectory() + fmt::format("{:016X}.{:016X}.tik", title_id, ticket_id);
 }
 
+void SetLibraryTitles(std::map<u64, std::string> titles) {
+    std::scoped_lock lock(library_titles_mutex);
+    library_titles = std::move(titles);
+}
+
+/// The path of the title's image in the frontend's game list, or an empty string
+static std::string GetLibraryTitlePath(Service::FS::MediaType media_type, u64 tid) {
+    if (media_type != Service::FS::MediaType::SDMC) {
+        return "";
+    }
+    std::scoped_lock lock(library_titles_mutex);
+    const auto it = library_titles.find(tid);
+    return it != library_titles.end() ? it->second : "";
+}
+
 FileSys::TitleMetadata GetTitleMetadata(Service::FS::MediaType media_type, u64 tid, bool update) {
     auto path = GetTitleMetadataPath(media_type, tid, update);
     FileSys::TitleMetadata tmd;
@@ -1784,6 +1803,14 @@ FileSys::TitleMetadata GetTitleMetadata(Service::FS::MediaType media_type, u64 t
         auto& bundle_handler = am->GetBundleCIAHandler();
         if (bundle_handler->HasTitle(tid, media_type)) {
             return *bundle_handler->GetTitleMetadata(tid, media_type);
+        }
+    }
+
+    if (!update) {
+        const std::string image = GetLibraryTitlePath(media_type, tid);
+        if (!image.empty()) {
+            return FileSys::TitleMetadata::MakeForImage(tid,
+                                                        FileUtil::IOFile(image, "rb").GetSize());
         }
     }
 
@@ -1847,7 +1874,8 @@ bool TitleContentExists(Service::FS::MediaType media_type, u64 tid, std::size_t 
         }
     }
 
-    return false;
+    return !update && index == FileSys::TMDContentIndex::Main &&
+           !GetLibraryTitlePath(media_type, tid).empty();
 }
 
 std::unique_ptr<FileUtil::IOFileBase> GetTitleContent(Service::FS::MediaType media_type, u64 tid,
@@ -1862,6 +1890,14 @@ std::unique_ptr<FileUtil::IOFileBase> GetTitleContent(Service::FS::MediaType med
         auto& bundle_handler = am->GetBundleCIAHandler();
         if (bundle_handler->HasTitle(tid, media_type, index)) {
             return bundle_handler->OpenContentFile(tid, media_type, index);
+        }
+    }
+
+    if (!update) {
+        // The whole image: who reads it takes the content's partition, as of a game card
+        const std::string image = GetLibraryTitlePath(media_type, tid);
+        if (!image.empty()) {
+            return std::make_unique<FileUtil::IOFile>(image, "rb");
         }
     }
 
@@ -1910,6 +1946,17 @@ std::string GetTitleContentPath(Service::FS::MediaType media_type, u64 tid, std:
     }
 
     return fmt::format("{}{:08x}.app", content_path, content_id);
+}
+
+std::string GetTitleLaunchPath(Service::FS::MediaType media_type, u64 tid) {
+    const std::string path = GetTitleContentPath(media_type, tid);
+    if (!FileUtil::Exists(path)) {
+        std::string image = GetLibraryTitlePath(media_type, tid);
+        if (!image.empty()) {
+            return image;
+        }
+    }
+    return path;
 }
 
 std::string GetTitlePath(Service::FS::MediaType media_type, u64 tid) {
@@ -2005,6 +2052,16 @@ void Module::ScanForTicketsImpl() {
             }
         }
     }
+
+    // The HOME Menu leaves out the titles of the SD card that have no ticket
+    {
+        std::scoped_lock lock(library_titles_mutex);
+        for (const auto& [tid, path] : library_titles) {
+            if (am_ticket_list.find(tid) == am_ticket_list.end()) {
+                am_ticket_list.insert(std::make_pair(tid, 0));
+            }
+        }
+    }
     LOG_DEBUG(Service_AM, "Finished ticket scan");
 }
 
@@ -2085,6 +2142,22 @@ void Module::ScanForTitlesImpl(Service::FS::MediaType media_type) {
                               am_title_list[static_cast<u32>(media_type)].end(),
                               e.first) == am_title_list[static_cast<u32>(media_type)].end()) {
                     am_title_list[static_cast<u32>(media_type)].push_back(e.first);
+                }
+            }
+        }
+
+        // The images of the game list, where the title is not installed
+        if (media_type == FS::MediaType::SDMC) {
+            auto& titles = am_title_list[static_cast<u32>(media_type)];
+            std::scoped_lock lock(library_titles_mutex);
+            for (const auto& [tid, path] : library_titles) {
+                if (stop_scan_flag) {
+                    break;
+                }
+                // (Opened to see whether it is there: on Android the path can be a document's URI)
+                if (std::find(titles.begin(), titles.end(), tid) == titles.end() &&
+                    FileUtil::IOFile(path, "rb").IsOpen()) {
+                    titles.push_back(tid);
                 }
             }
         }

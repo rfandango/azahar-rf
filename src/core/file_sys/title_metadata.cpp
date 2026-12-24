@@ -14,6 +14,20 @@
 
 namespace FileSys {
 
+TitleMetadata TitleMetadata::MakeForImage(u64 title_id, u64 size) {
+    constexpr u32 TITLE_TYPE_CTR = 0x40;
+
+    TitleMetadata tmd{};
+    tmd.SetTitleID(title_id);
+    tmd.SetTitleType(TITLE_TYPE_CTR);
+    tmd.tmd_body.content_count = 1;
+    ContentChunk main_content{};
+    main_content.size = size;
+    tmd.AddContentChunk(main_content);
+    tmd.load_result = Loader::ResultStatus::Success;
+    return tmd;
+}
+
 Loader::ResultStatus TitleMetadata::Load(const std::string& file_path) {
     FileUtil::IOFile file(file_path, "rb");
     if (!file.IsOpen()) {
