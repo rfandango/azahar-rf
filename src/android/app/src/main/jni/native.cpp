@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <codecvt>
+#include <filesystem>
 #include <thread>
 #include <dlfcn.h>
 
@@ -1571,6 +1572,13 @@ void Java_org_citra_citra_1emu_NativeLibrary_deleteVulkanShaderCache(JNIEnv* env
             }
             return true;
         });
+
+    // The flag of a load that has crashed (Vulkan::PipelineCache::GetLoadFlagPath)
+    if (const std::string& private_path = FileUtil::GetPrivatePath(); !private_path.empty()) {
+        std::error_code error;
+        std::filesystem::remove(fmt::format("{}{:016X}-loading.flag", private_path, title_id),
+                                error);
+    }
 }
 
 void JNICALL Java_org_citra_citra_1emu_NativeLibrary_addDefaultSetting(JNIEnv* env, jobject obj,
@@ -1582,6 +1590,12 @@ void JNICALL Java_org_citra_citra_1emu_NativeLibrary_setBundledModsRoot(JNIEnv* 
                                                                         [[maybe_unused]] jobject obj,
                                                                         jstring root) {
     FileSys::BundledMods::SetRoot(GetJString(env, root));
+}
+
+void JNICALL Java_org_citra_citra_1emu_NativeLibrary_setPrivatePath(JNIEnv* env,
+                                                                    [[maybe_unused]] jobject obj,
+                                                                    jstring path) {
+    FileUtil::SetPrivatePath(GetJString(env, path));
 }
 
 jstring JNICALL Java_org_citra_citra_1emu_NativeLibrary_takeBundledModNotice(

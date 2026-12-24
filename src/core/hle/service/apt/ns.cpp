@@ -9,7 +9,7 @@
 
 namespace Service::NS {
 
-std::shared_ptr<Kernel::Process> LaunchTitle(Core::System& system, FS::MediaType media_type,
+std::shared_ptr<Loader::AppLoader> OpenTitle(Core::System& system, FS::MediaType media_type,
                                              u64 title_id) {
     std::string path;
 
@@ -19,7 +19,15 @@ std::shared_ptr<Kernel::Process> LaunchTitle(Core::System& system, FS::MediaType
         path = AM::GetTitleContentPath(media_type, title_id);
     }
 
-    auto loader = Loader::GetLoader(path);
+    return Loader::GetLoader(path);
+}
+
+std::shared_ptr<Kernel::Process> LaunchTitle(Core::System& system, FS::MediaType media_type,
+                                             u64 title_id,
+                                             std::shared_ptr<Loader::AppLoader> loader) {
+    if (!loader) {
+        loader = OpenTitle(system, media_type, title_id);
+    }
     u64 program_id;
 
     if (!loader || loader->ReadProgramId(program_id) != Loader::ResultStatus::Success ||

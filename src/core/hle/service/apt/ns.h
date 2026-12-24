@@ -13,11 +13,22 @@ namespace Core {
 class System;
 }
 
+namespace Loader {
+class AppLoader;
+}
+
 namespace Service::NS {
 
-/// Loads and launches the title identified by title_id in the specified media type.
-std::shared_ptr<Kernel::Process> LaunchTitle(Core::System& system, FS::MediaType media_type,
+/// Opens the file of a title, or returns nullptr if there is none. May run on another thread than
+/// the emulation's.
+std::shared_ptr<Loader::AppLoader> OpenTitle(Core::System& system, FS::MediaType media_type,
                                              u64 title_id);
+
+/// Loads and launches the title identified by title_id in the specified media type, from the
+/// loader that OpenTitle has returned for it if there is one.
+std::shared_ptr<Kernel::Process> LaunchTitle(Core::System& system, FS::MediaType media_type,
+                                             u64 title_id,
+                                             std::shared_ptr<Loader::AppLoader> loader = nullptr);
 
 /// Reboots the system to the specified title.
 void RebootToTitle(Core::System& system, FS::MediaType media_type, u64 title_id,

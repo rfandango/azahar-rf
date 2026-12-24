@@ -131,9 +131,10 @@ ResultStatus AppLoader_NCCH::LoadExec(std::shared_ptr<Kernel::Process>& process)
     if (!is_loaded)
         return ResultStatus::ErrorNotLoaded;
 
-    std::vector<u8> code;
+    std::vector<u8> code = std::move(preloaded_code);
+    preloaded_code.clear();
     u64_le program_id;
-    if (ResultStatus::Success == ReadCode(code) &&
+    if ((!code.empty() || ResultStatus::Success == ReadCode(code)) &&
         ResultStatus::Success == ReadProgramId(program_id)) {
         if (IsGbaVirtualConsole(code)) {
             LOG_ERROR(Loader, "Encountered unsupported GBA Virtual Console code section.");
@@ -447,6 +448,18 @@ ResultStatus AppLoader_NCCH::OpenUpdateNCCH() {
     }
 
     return result;
+}
+
+void AppLoader_NCCH::Preload() {
+    if (is_loaded || !preloaded_code.empty() || base_ncch.Load() != ResultStatus::Success) {
+        return;
+    }
+    FileSys::NCCHContainer& ncch =
+        OpenUpdateNCCH() == ResultStatus::Success ? update_ncch : base_ncch;
+    if (ncch.LoadSectionExeFS(".code", preloaded_code) != ResultStatus::Success) {
+        // Load reports it
+        preloaded_code.clear();
+    }
 }
 
 ResultStatus AppLoader_NCCH::Load(std::shared_ptr<Kernel::Process>& process) {

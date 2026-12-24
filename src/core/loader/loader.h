@@ -124,6 +124,12 @@ public:
     virtual ResultStatus Load(std::shared_ptr<Kernel::Process>& process) = 0;
 
     /**
+     * Reads what Load is going to need, so that less of it is left to wait for there. Doesn't
+     * touch the emulated system: may run on another thread while that goes on. Optional.
+     */
+    virtual void Preload() {}
+
+    /**
      * Loads the core version (FIRM title ID low) that this application needs.
      * This function defaults to 0x2 (NATIVE_FIRM) if it can't read the
      * information.

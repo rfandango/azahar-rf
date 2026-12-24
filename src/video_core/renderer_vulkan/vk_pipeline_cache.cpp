@@ -6,6 +6,8 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <mutex>
 #include <optional>
@@ -511,9 +513,35 @@ void PipelineCache::SwitchCache(u64 title_id, const std::atomic_bool& stop_loadi
     }
 }
 
+// The flag is made and removed at every load, while the game waits: it goes to the app's own
+// directory where there is one (see FileUtil::GetPrivatePath)
+static bool LoadFlagExists(const std::string& path) {
+    if (FileUtil::GetPrivatePath().empty()) {
+        return FileUtil::Exists(path);
+    }
+    std::error_code error;
+    return std::filesystem::exists(path, error);
+}
+
+static bool CreateLoadFlag(const std::string& path) {
+    if (FileUtil::GetPrivatePath().empty()) {
+        return FileUtil::CreateEmptyFile(path);
+    }
+    return std::ofstream{path}.is_open();
+}
+
+static void DeleteLoadFlag(const std::string& path) {
+    if (FileUtil::GetPrivatePath().empty()) {
+        FileUtil::Delete(path);
+        return;
+    }
+    std::error_code error;
+    std::filesystem::remove(path, error);
+}
+
 bool PipelineCache::LoadCacheCrashed(u64 title_id) const {
     return Settings::values.use_disk_shader_cache && !load_flag_titles.contains(title_id) &&
-           FileUtil::Exists(GetLoadFlagPath(title_id));
+           LoadFlagExists(GetLoadFlagPath(title_id));
 }
 
 bool PipelineCache::SetCacheLoadFlag(u64 title_id) {
@@ -523,7 +551,7 @@ bool PipelineCache::SetCacheLoadFlag(u64 title_id) {
         return false;
     }
     load_flag_titles.insert(title_id);
-    if (!FileUtil::CreateEmptyFile(GetLoadFlagPath(title_id))) {
+    if (!CreateLoadFlag(GetLoadFlagPath(title_id))) {
         LOG_ERROR(Render_Vulkan, "Failed to create the load flag of title_id={:016X}", title_id);
         return false;
     }
@@ -533,12 +561,14 @@ bool PipelineCache::SetCacheLoadFlag(u64 title_id) {
 void PipelineCache::QueueClearCacheLoadFlag(u64 title_id) {
     pipeline_workers.QueueWork([path = GetLoadFlagPath(title_id), disk_cache = curr_disk_cache] {
         disk_cache->WaitLoadCachedPipelines();
-        FileUtil::Delete(path);
+        DeleteLoadFlag(path);
     });
 }
 
 std::string PipelineCache::GetLoadFlagPath(u64 title_id) const {
-    return fmt::format("{}{:016X}-loading.flag", GetPipelineCacheDir(), title_id);
+    const std::string& private_path = FileUtil::GetPrivatePath();
+    return fmt::format("{}{:016X}-loading.flag",
+                       private_path.empty() ? GetPipelineCacheDir() : private_path, title_id);
 }
 
 void PipelineCache::LoadDriverPipelineDiskCache(

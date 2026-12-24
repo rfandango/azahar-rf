@@ -45,6 +45,8 @@ public:
 
     ResultStatus Load(std::shared_ptr<Kernel::Process>& process) override;
 
+    void Preload() override;
+
     std::pair<std::optional<u32>, ResultStatus> LoadCoreVersion() override;
 
     /**
@@ -116,6 +118,9 @@ private:
     FileSys::NCCHContainer update_ncch;
     FileSys::NCCHContainer* overlay_ncch;
     std::unique_ptr<Service::AM::BundleCIAHandler> bundle_cia_handler;
+
+    /// The .code section, where Preload has read it already
+    std::vector<u8> preloaded_code;
 
     std::vector<u32> preferred_regions;
 

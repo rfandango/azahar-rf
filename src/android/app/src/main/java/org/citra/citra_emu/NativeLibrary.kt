@@ -338,6 +338,9 @@ object NativeLibrary {
     /** Where the app's built-in mods are unpacked (BundledMods), for the core */
     external fun setBundledModsRoot(root: String)
 
+    /** The app's own directory, where the core may keep small files that are to be quick */
+    external fun setPrivatePath(path: String)
+
     /**
      * A notice from the last boot for the user (a chosen built-in mod left out, and why), once;
      * empty if there is none

@@ -1111,6 +1111,19 @@ std::string SerializePath(const std::string& input, bool is_saving) {
     return result;
 }
 
+static std::string g_private_path;
+
+void SetPrivatePath(std::string path) {
+    g_private_path = std::move(path);
+    if (!g_private_path.empty() && !g_private_path.ends_with(DIR_SEP_CHR)) {
+        g_private_path += DIR_SEP_CHR;
+    }
+}
+
+const std::string& GetPrivatePath() {
+    return g_private_path;
+}
+
 const std::string& GetUserPath(UserPath path) {
     // Set up all paths and files on the first run
     if (g_paths.empty())

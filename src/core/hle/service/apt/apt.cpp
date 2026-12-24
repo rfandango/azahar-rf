@@ -688,8 +688,25 @@ void Module::APTInterface::PrepareToStartApplication(Kernel::HLERequestContext& 
     LOG_INFO(Service_APT, "called title_id={:#010X} media_type={} flags={:#010X}", title_id,
              media_type, flags);
 
-    IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
-    rb.Push(apt->applet_manager->PrepareToStartApplication(title_id, media_type));
+    if (apt->system.IsRunAheadSpeculating()) {
+        IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
+        rb.Push(apt->applet_manager->PrepareToStartApplication(title_id, media_type));
+        return;
+    }
+
+    // Opening the title takes long enough to be heard and seen: only the caller waits for it
+    auto loader = std::make_shared<std::shared_ptr<Loader::AppLoader>>();
+    ctx.RunAsync(
+        [loader, open = apt->applet_manager->OpenApplicationTask(title_id, media_type)](
+            Kernel::HLERequestContext&) {
+            *loader = open();
+            return 0;
+        },
+        [apt = apt, loader, title_id, media_type](Kernel::HLERequestContext& ctx) {
+            apt->applet_manager->SetOpenedApplication(std::move(*loader));
+            IPC::RequestBuilder rb(ctx, 1, 0);
+            rb.Push(apt->applet_manager->PrepareToStartApplication(title_id, media_type));
+        });
 }
 
 void Module::APTInterface::StartApplication(Kernel::HLERequestContext& ctx) {
@@ -703,8 +720,25 @@ void Module::APTInterface::StartApplication(Kernel::HLERequestContext& ctx) {
     LOG_INFO(Service_APT, "called parameter_size={:#010X}, hmac_size={:#010X}, paused={}",
              parameter_size, hmac_size, paused);
 
-    IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
-    rb.Push(apt->applet_manager->StartApplication(parameter, hmac, paused));
+    if (apt->system.IsRunAheadSpeculating()) {
+        IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
+        rb.Push(apt->applet_manager->StartApplication(parameter, hmac, paused));
+        return;
+    }
+
+    // So does reading its code
+    auto loader = std::make_shared<std::shared_ptr<Loader::AppLoader>>();
+    ctx.RunAsync(
+        [loader, preload = apt->applet_manager->PreloadApplicationTask()](
+            Kernel::HLERequestContext&) {
+            *loader = preload();
+            return 0;
+        },
+        [apt = apt, loader, parameter, hmac, paused](Kernel::HLERequestContext& ctx) {
+            apt->applet_manager->SetOpenedApplication(std::move(*loader));
+            IPC::RequestBuilder rb(ctx, 1, 0);
+            rb.Push(apt->applet_manager->StartApplication(parameter, hmac, paused));
+        });
 }
 
 void Module::APTInterface::WakeupApplication(Kernel::HLERequestContext& ctx) {

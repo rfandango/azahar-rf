@@ -220,6 +220,12 @@ bool SetCurrentDir(const std::string& directory);
 
 void SetUserPath(const std::string& path = "");
 
+/// A directory of the app's own, for small files of no use to the user. Where user data is in
+/// shared storage, as on Android, creating a file there takes up to half a second; here it takes
+/// no time. Empty if the platform has none. Its files are for the standard library, not IOFile.
+void SetPrivatePath(std::string path);
+[[nodiscard]] const std::string& GetPrivatePath();
+
 void SetCurrentRomPath(const std::string& path);
 [[nodiscard]] std::string GetCurrentRomPath();
 

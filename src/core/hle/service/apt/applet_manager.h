@@ -5,6 +5,7 @@
 #pragma once
 
 #include <array>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -25,6 +26,10 @@ class System;
 
 namespace HLE::Applets {
 class Applet;
+}
+
+namespace Loader {
+class AppLoader;
 }
 
 namespace Service::APT {
@@ -409,6 +414,16 @@ public:
         std::memcpy(&capture_info.get(), buffer.data(), sizeof(CaptureBufferInfo));
     }
 
+    /// Reading a title takes a while, and can be done ahead on another thread with the two of
+    /// these: first the one that PrepareToStartApplication is called with next, then the one that
+    /// it was called with. What they return is to be handed on with SetOpenedApplication.
+    std::function<std::shared_ptr<Loader::AppLoader>()> OpenApplicationTask(
+        u64 title_id, FS::MediaType media_type);
+    std::function<std::shared_ptr<Loader::AppLoader>()> PreloadApplicationTask();
+    void SetOpenedApplication(std::shared_ptr<Loader::AppLoader> loader) {
+        opened_application = std::move(loader);
+    }
+
     Result PrepareToStartApplication(u64 title_id, FS::MediaType media_type);
     Result StartApplication(const std::vector<u8>& parameter, const std::vector<u8>& hmac,
                             bool paused);
@@ -471,6 +486,9 @@ private:
 
     ApplicationJumpParameters app_jump_parameters{};
     boost::optional<ApplicationStartParameters> app_start_parameters{};
+    /// The title of app_start_parameters, where it is open already. (Not in a save state: it is
+    /// opened again then.)
+    std::shared_ptr<Loader::AppLoader> opened_application;
     boost::optional<DeliverArg> deliver_arg{};
     boost::optional<SysMenuArg> sys_menu_arg{};
     u64 home_menu_tid_to_start{};

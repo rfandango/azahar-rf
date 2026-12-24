@@ -20,6 +20,7 @@
 #include "core/hle/service/gsp/gsp_gpu.h"
 #include "core/hle/service/hid/hid.h"
 #include "core/memory/guest_write.h"
+#include "core/loader/loader.h"
 #include "video_core/utils.h"
 
 SERVICE_CONSTRUCT_IMPL(Service::APT::AppletManager)
@@ -1427,7 +1428,34 @@ Result AppletManager::DoApplicationJump(const DeliverArg& arg) {
     }
 }
 
+std::function<std::shared_ptr<Loader::AppLoader>()> AppletManager::OpenApplicationTask(
+    u64 title_id, FS::MediaType media_type) {
+    return [this, title_id = ConvertTitleID(system, title_id), media_type] {
+        auto loader = NS::OpenTitle(system, media_type, title_id);
+        if (loader) {
+            // Reads the headers
+            loader->LoadKernelMemoryMode();
+        }
+        return loader;
+    };
+}
+
+std::function<std::shared_ptr<Loader::AppLoader>()> AppletManager::PreloadApplicationTask() {
+    if (!app_start_parameters) {
+        return [] { return std::shared_ptr<Loader::AppLoader>{}; };
+    }
+    return [this, loader = std::move(opened_application), params = *app_start_parameters] {
+        auto opened =
+            loader ? loader : NS::OpenTitle(system, params.next_media_type, params.next_title_id);
+        if (opened) {
+            opened->Preload();
+        }
+        return opened;
+    };
+}
+
 Result AppletManager::PrepareToStartApplication(u64 title_id, FS::MediaType media_type) {
+    auto loader = std::exchange(opened_application, nullptr);
     if (system.IsRunAheadSpeculating()) {
         system.NoteRunAheadSpeculationAbort();
         return ResultSuccess;
@@ -1447,17 +1475,11 @@ Result AppletManager::PrepareToStartApplication(u64 title_id, FS::MediaType medi
 
     title_id = ConvertTitleID(system, title_id);
 
-    std::string path;
-    if (media_type == FS::MediaType::GameCard) {
-        path = system.GetCartridge();
-    } else {
-        path = AM::GetTitleContentPath(media_type, title_id);
-    }
-
     next_app_mediatype = media_type;
 
-    auto loader = Loader::GetLoader(path);
-
+    if (!loader) {
+        loader = NS::OpenTitle(system, media_type, title_id);
+    }
     if (!loader) {
         LOG_ERROR(Service_APT, "Could not find .app for title 0x{:016x}", title_id);
         // TODO: Find proper error code
@@ -1506,6 +1528,7 @@ Result AppletManager::PrepareToStartApplication(u64 title_id, FS::MediaType medi
     app_start_parameters.emplace();
     app_start_parameters->next_title_id = title_id;
     app_start_parameters->next_media_type = media_type;
+    opened_application = std::move(loader);
 
     capture_info.reset();
 
@@ -1539,7 +1562,8 @@ Result AppletManager::StartApplication(const std::vector<u8>& parameter,
 
     // Launch the title directly.
     auto process = NS::LaunchTitle(system, app_start_parameters->next_media_type,
-                                   app_start_parameters->next_title_id);
+                                   app_start_parameters->next_title_id,
+                                   std::exchange(opened_application, nullptr));
     if (!process) {
         LOG_CRITICAL(Service_APT, "Failed to launch title during application start, exiting.");
         system.RequestShutdown();

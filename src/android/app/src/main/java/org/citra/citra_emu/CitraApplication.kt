@@ -60,6 +60,7 @@ class CitraApplication : Application() {
         createNotificationChannel()
         NativeLibrary.playTimeManagerInit()
         BundledMods.install(applicationContext)
+        NativeLibrary.setPrivatePath(filesDir.absolutePath)
     }
 
     fun logDeviceInfo() {
