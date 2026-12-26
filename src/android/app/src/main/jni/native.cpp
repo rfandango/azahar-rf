@@ -47,6 +47,8 @@
 #include "core/frontend/applets/default_applets.h"
 #include "core/frontend/camera/factory.h"
 #include "core/hle/service/am/am.h"
+#include "core/hle/service/apt/applet_manager.h"
+#include "core/hle/service/apt/apt.h"
 #include "core/hle/service/fs/archive.h"
 #include "core/hle/service/nfc/nfc.h"
 #include "core/hw/unique_data.h"
@@ -116,6 +118,9 @@ jlong ptm_current_title_id = std::numeric_limits<jlong>::max(); // Arbitrary def
 
 std::atomic<bool> stop_run{true};
 std::atomic<bool> pause_emulation{false};
+std::atomic<bool> save_home_menu{false};
+/// The emulated time at which the HOME Menu was last done with that
+std::chrono::microseconds home_menu_saved_at{};
 std::atomic<int> startup_load_state_slot{-1};
 std::atomic<bool> startup_load_state_force{false};
 
@@ -253,6 +258,60 @@ static void WaitForEmulationSurfaces(std::unique_lock<std::recursive_mutex>& sur
     surface_cv.wait_for(surface_lock, std::chrono::seconds(2),
                         [] { return s_secondary_surface != nullptr; });
     surface_cv.wait(surface_lock, [] { return s_surface != nullptr; });
+}
+
+/// Runs the emulation for as long as go_on says, at most for max_time, and shows nothing of it:
+/// the activity is closing or in the background, and its surfaces are gone or about to go.
+static void RunUnseen(Core::System& system, std::chrono::milliseconds max_time,
+                      const std::function<bool()>& go_on) {
+    system.GPU().SetRunAheadSuppressPresent(true);
+    // Nothing holds the emulation to its speed then, while files are written in their own time
+    const auto start = std::chrono::steady_clock::now();
+    const auto emulated_start = system.CoreTiming().GetGlobalTimeUs();
+    while (go_on() && std::chrono::steady_clock::now() - start < max_time &&
+           system.RunLoop() == Core::System::ResultStatus::Success) {
+        std::this_thread::sleep_until(start + system.CoreTiming().GetGlobalTimeUs() -
+                                      emulated_start);
+    }
+    system.GPU().SetRunAheadSuppressPresent(false);
+}
+
+/// Lets the HOME Menu save its layout and close, where it is what runs: it saves only when the
+/// console is turned off or a title is started, and the emulation just ended before it could.
+static void CloseHomeMenu(Core::System& system) {
+    const auto apt = Service::APT::GetModule(system);
+    if (apt && apt->GetAppletManager()->ShutDownHomeMenu(true)) {
+        RunUnseen(system, std::chrono::seconds(6), [] { return true; });
+    }
+}
+
+/// Lets the HOME Menu save its layout while the app is in the background or among the recent apps:
+/// it can be swiped away or ended by the system from there, and is told of neither.
+static void SaveHomeMenu(Core::System& system) {
+    // Back at its icons, it takes a moment until it heeds the power button again. (The recent apps
+    // are opened, and the app is left from there.)
+    const auto is_settled = [&system] {
+        return system.CoreTiming().GetGlobalTimeUs() - home_menu_saved_at >=
+               std::chrono::milliseconds(1500);
+    };
+    const auto apt = Service::APT::GetModule(system);
+    if (home_menu_saved_at.count() != 0 && !is_settled()) {
+        RunUnseen(system, std::chrono::seconds(2), [&] { return !stop_run && !is_settled(); });
+    }
+    if (apt && apt->GetAppletManager()->SaveHomeMenu()) {
+        // Nor is anything of it heard
+        const float volume = Settings::values.volume.GetValue();
+        SCOPE_EXIT({ Settings::values.volume = volume; });
+        Settings::values.volume = 0;
+        // Where the user ends the emulation, the rest of it happens there
+        RunUnseen(system, std::chrono::seconds(4), [&apt] {
+            return !stop_run && apt->GetAppletManager()->IsHomeMenuBusy();
+        });
+        // What was asked for in the meantime is done: the recent apps are announced twice, and
+        // leaving the app from there comes on top of it
+        save_home_menu = false;
+        home_menu_saved_at = system.CoreTiming().GetGlobalTimeUs();
+    }
 }
 
 static Core::System::ResultStatus RunCitra(const std::string& filepath) {
@@ -415,6 +474,8 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
 
     stop_run = false;
     pause_emulation = false;
+    save_home_menu = false;
+    home_menu_saved_at = {};
 
     LoadDiskCacheProgress(VideoCore::LoadCallbackStage::Prepare, 0, 0, "");
 
@@ -450,7 +511,9 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
 
     // Start running emulation
     while (!stop_run) {
-        if (!pause_emulation) {
+        if (save_home_menu.exchange(false)) {
+            SaveHomeMenu(system);
+        } else if (!pause_emulation) {
             const auto result = system.RunLoop();
             if (result == Core::System::ResultStatus::Success) {
                 continue;
@@ -478,10 +541,13 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
             Settings::values.volume = 0;
 
             std::unique_lock pause_lock{paused_mutex};
-            running_cv.wait(pause_lock, [] { return !pause_emulation || stop_run; });
+            running_cv.wait(pause_lock,
+                            [] { return !pause_emulation || stop_run || save_home_menu; });
             window->PollEvents();
         }
     }
+
+    CloseHomeMenu(system);
 
     return Core::System::ResultStatus::Success;
 }
@@ -1006,6 +1072,15 @@ void Java_org_citra_citra_1emu_NativeLibrary_pauseEmulation([[maybe_unused]] JNI
     if (handler) {
         handler->DisableSensors();
     }
+}
+
+void Java_org_citra_citra_1emu_NativeLibrary_saveHomeMenu([[maybe_unused]] JNIEnv* env,
+                                                          [[maybe_unused]] jobject obj) {
+    {
+        std::scoped_lock lock(paused_mutex);
+        save_home_menu = true;
+    }
+    running_cv.notify_all();
 }
 
 void Java_org_citra_citra_1emu_NativeLibrary_stopEmulation([[maybe_unused]] JNIEnv* env,

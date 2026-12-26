@@ -30,6 +30,12 @@ namespace Service::APT {
 static constexpr u64 button_update_interval_us = 16666;
 /// The interval at which the HLE Applet update callback will be called, 16.6ms.
 static constexpr u64 hle_applet_update_interval_us = 16666;
+/// How long the HOME Menu gets to save when the power button is pressed (it takes about 0.5 s),
+/// and to close when it is told to shut down (about 0.6 s)
+static constexpr u64 home_menu_save_us = 1500000;
+static constexpr u64 home_menu_close_timeout_us = 3000000;
+/// How long it takes from the power button's screen back to the icons
+static constexpr u64 home_menu_return_us = 1000000;
 
 struct AppletTitleData {
     // There are two possible applet ids for each applet.
@@ -560,6 +566,63 @@ void AppletManager::SendNotificationToAll(Notification notification) {
     }
 }
 
+void AppletManager::NotifyHomeMenu(Notification notification) {
+    const auto slot_data = GetAppletSlot(AppletSlot::HomeMenu);
+    slot_data->notification = notification;
+    slot_data->notification_event->Signal();
+}
+
+bool AppletManager::ShutDownHomeMenu(bool press_power) {
+    if (home_menu_shutdown_step != Notification::None) {
+        // Where it was only to save, it closes after that
+        home_menu_goes_on = false;
+        return true;
+    }
+    if (active_slot != AppletSlot::HomeMenu || !GetAppletSlot(AppletSlot::HomeMenu)->registered) {
+        return false;
+    }
+
+    home_menu_shutdown_step = press_power ? Notification::PowerButtonClick : Notification::Shutdown;
+    NotifyHomeMenu(home_menu_shutdown_step);
+    system.CoreTiming().ScheduleEvent(
+        usToCycles(press_power ? home_menu_save_us : home_menu_close_timeout_us),
+        home_menu_shutdown_event);
+    return true;
+}
+
+bool AppletManager::SaveHomeMenu() {
+    if (home_menu_shutdown_step != Notification::None || !ShutDownHomeMenu(true)) {
+        return false;
+    }
+    home_menu_goes_on = true;
+    return true;
+}
+
+void AppletManager::HomeMenuShutdownEvent(std::uintptr_t user_data, s64 cycles_late) {
+    if (home_menu_goes_on) {
+        if (home_menu_shutdown_step == Notification::PowerButtonClick) {
+            home_menu_shutdown_step = Notification::HomeButtonSingle;
+            NotifyHomeMenu(Notification::HomeButtonSingle);
+            system.CoreTiming().ScheduleEvent(usToCycles(home_menu_return_us) - cycles_late,
+                                              home_menu_shutdown_event);
+        } else {
+            home_menu_shutdown_step = Notification::None;
+            home_menu_goes_on = false;
+        }
+        return;
+    }
+    if (home_menu_shutdown_step != Notification::Shutdown) {
+        // It has saved, and waits for the user to turn the console off (or is on its way back)
+        home_menu_shutdown_step = Notification::Shutdown;
+        NotifyHomeMenu(Notification::Shutdown);
+        system.CoreTiming().ScheduleEvent(usToCycles(home_menu_close_timeout_us) - cycles_late,
+                                          home_menu_shutdown_event);
+        return;
+    }
+    LOG_WARNING(Service_APT, "The HOME Menu did not close in time, shutting down without it");
+    system.RequestShutdown();
+}
+
 Result AppletManager::CreateHLEApplet(AppletId id, AppletId parent, bool preload) {
     switch (id) {
     case AppletId::SoftwareKeyboard1:
@@ -939,6 +1002,7 @@ Result AppletManager::CloseSystemApplet(std::shared_ptr<Kernel::Object> object,
 
     auto slot = GetAppletSlot(active_slot);
     auto closed_applet_id = slot->applet_id;
+    const bool closed_home_menu = active_slot == AppletSlot::HomeMenu;
 
     active_slot = last_system_launcher_slot;
     slot->Reset();
@@ -954,6 +1018,11 @@ Result AppletManager::CloseSystemApplet(std::shared_ptr<Kernel::Object> object,
             .object = std::move(object),
             .buffer = buffer,
         });
+    }
+
+    // Told to shut down, it has saved what it keeps by now
+    if (closed_home_menu && home_menu_shutdown_step != Notification::None) {
+        system.RequestShutdown();
     }
 
     // TODO: Terminate the running applet title
@@ -1831,12 +1900,17 @@ AppletManager::AppletManager(Core::System& system) : system(system) {
             ButtonUpdateEvent(user_data, cycles_late);
         });
     system.CoreTiming().ScheduleEvent(usToCycles(button_update_interval_us), button_update_event);
+    home_menu_shutdown_event = system.CoreTiming().RegisterEvent(
+        "APT HOME Menu Shutdown Event", [this](std::uintptr_t user_data, s64 cycles_late) {
+            HomeMenuShutdownEvent(user_data, cycles_late);
+        });
 }
 
 AppletManager::~AppletManager() {
     if (!system.Memory().IsRunAheadCheckpointMode()) {
         system.CoreTiming().RemoveEvent(hle_applet_update_event);
         system.CoreTiming().RemoveEvent(button_update_event);
+        system.CoreTiming().RemoveEvent(home_menu_shutdown_event);
     }
 }
 

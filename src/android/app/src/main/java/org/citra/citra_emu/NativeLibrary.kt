@@ -206,6 +206,13 @@ object NativeLibrary {
     external fun stopEmulation()
 
     /**
+     * Has the HOME Menu save where its icons are and what its folders are called, if it is what
+     * runs. For when the app has gone to the background or is shown among the recent apps: it can
+     * end there without a word.
+     */
+    external fun saveHomeMenu()
+
+    /**
      * Returns true if emulation is running (or is paused).
      */
     external fun isRunning(): Boolean

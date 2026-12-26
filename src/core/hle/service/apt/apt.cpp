@@ -96,7 +96,10 @@ void Module::NSInterface::ShutdownAsync(Kernel::HLERequestContext& ctx) {
 
     LOG_INFO(Service_APT, "called");
 
-    apt->system.RequestShutdown();
+    // NS turns the console off only when the applets have closed
+    if (!apt->applet_manager->ShutDownHomeMenu(false)) {
+        apt->system.RequestShutdown();
+    }
 
     IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
     rb.Push(ResultSuccess);

@@ -285,6 +285,8 @@ public:
         power_button = std::move(other.power_button);
         last_home_button_state = other.last_home_button_state;
         last_power_button_state = other.last_power_button_state;
+        home_menu_shutdown_step = other.home_menu_shutdown_step;
+        home_menu_goes_on = other.home_menu_goes_on;
         is_device_reload_pending.store(other.is_device_reload_pending.load(),
                                        std::memory_order_relaxed);
     }
@@ -324,6 +326,28 @@ public:
 
     ResultVal<Notification> InquireNotification(AppletId app_id);
     Result SendNotification(Notification notification);
+
+    /**
+     * Has the HOME Menu shut down as it does when a console is turned off, if it is what is on the
+     * screen: it is told and closes, and the emulation ends when it has, or when it has not after
+     * a while.
+     * @param press_power whether the power button is pressed first, as the user does on a console.
+     * That is what has it save where the icons are, those of the SD card's titles among them.
+     * @returns whether it is shutting down; if not, nothing was started.
+     */
+    bool ShutDownHomeMenu(bool press_power);
+
+    /**
+     * Has the HOME Menu save where its icons are and go on, if it is what is on the screen: the
+     * power button is pressed, and then the HOME button, which leads back from what that shows.
+     * @returns whether it was started; IsHomeMenuBusy tells when it is done.
+     */
+    bool SaveHomeMenu();
+
+    /// Whether the HOME Menu is saving or shutting down on the emulator's behalf
+    bool IsHomeMenuBusy() const {
+        return home_menu_shutdown_step != Notification::None;
+    }
 
     Result PrepareToStartLibraryApplet(AppletId applet_id);
     Result PreloadLibraryApplet(AppletId applet_id);
@@ -557,6 +581,12 @@ private:
     bool last_home_button_state = false;
     bool last_power_button_state = false;
 
+    /// What the HOME Menu that is shutting down was told last (None: it is not shutting down)
+    Notification home_menu_shutdown_step = Notification::None;
+    /// It is only to save, and goes on then
+    bool home_menu_goes_on = false;
+    Core::TimingEventType* home_menu_shutdown_event{};
+
     FS::MediaType next_app_mediatype = static_cast<FS::MediaType>(UINT32_MAX);
 
     Core::System& system;
@@ -578,6 +608,9 @@ private:
     void SendApplicationParameterAfterRegistration(const MessageParameter& parameter);
 
     void SendNotificationToAll(Notification notification);
+
+    void NotifyHomeMenu(Notification notification);
+    void HomeMenuShutdownEvent(std::uintptr_t user_data, s64 cycles_late);
 
     void EnsureHomeMenuLoaded();
 

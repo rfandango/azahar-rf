@@ -6,7 +6,10 @@ package org.citra.citra_emu.activities
 
 import android.Manifest.permission
 import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -21,6 +24,7 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -97,6 +101,18 @@ class EmulationActivity : AppCompatActivity() {
         if (!PermissionsHandler.hasWriteAccess(applicationContext)) return false
         return DirectoryInitialization.start() ==
             DirectoryInitialization.DirectoryInitializationState.CITRA_DIRECTORIES_INITIALIZED
+    }
+
+    /**
+     * The recent apps show this activity without pausing it, and swiping it away there can end the
+     * app at once: this is the last it hears.
+     */
+    private val recentAppsReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.getStringExtra("reason") == "recentapps") {
+                NativeLibrary.saveHomeMenu()
+            }
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -307,9 +323,23 @@ class EmulationActivity : AppCompatActivity() {
         super.onResume()
     }
 
+    override fun onStart() {
+        super.onStart()
+        ContextCompat.registerReceiver(
+            this,
+            recentAppsReceiver,
+            IntentFilter(Intent.ACTION_CLOSE_SYSTEM_DIALOGS),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+    }
+
     override fun onStop() {
+        unregisterReceiver(recentAppsReceiver)
         secondaryDisplayManager.releasePresentation()
         super.onStop()
+        if (!isFinishing && !isChangingConfigurations) {
+            NativeLibrary.saveHomeMenu()
+        }
     }
 
     override fun onPause() {
