@@ -51,6 +51,16 @@ public:
         return stride;
     }
 
+    /// Returns the bytes a display transfer writes. The output size in its registers is the one
+    /// before downscaling: a transfer that averages 2x1 or 2x2 pixels writes a half or a quarter
+    /// of it.
+    [[nodiscard]] static constexpr u32 TransferExtent(u32 width, u32 height, u32 bytes_per_pixel,
+                                                      bool halves_width,
+                                                      bool halves_height) noexcept {
+        return (halves_width ? width / 2 : width) * (halves_height ? height / 2 : height) *
+               bytes_per_pixel;
+    }
+
     /// Returns the displayed top-screen buffer overlapped by `[output_start, output_start +
     /// output_extent)`, or 0 if the transfer does not target a known displayed top-screen buffer.
     [[nodiscard]] PAddr FindShownTarget(PAddr output_start, u32 output_extent,

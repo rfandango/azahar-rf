@@ -194,6 +194,29 @@ TEST_CASE("PacingPolicy render-ahead detection and hold/release lifecycle", "[vi
     CHECK_FALSE(pace.ShouldHold(fb1, true));
 }
 
+TEST_CASE("PacingPolicy takes a downscaled transfer for the size it writes", "[video_core]") {
+    using VideoCore::PacingPolicy;
+    // Picross 3D: Round 2 renders its bottom screen at 480x640 and has the transfer average it to
+    // 240x320. The bottom screen's buffer lies between two buffers of the top screen.
+    constexpr PAddr top0 = 0x20003120;
+    constexpr PAddr bottom0 = 0x20049630;
+    constexpr PAddr top1 = 0x200C7F50;
+    constexpr u32 top_size = 240 * 400 * 3;
+    PacingPolicy pace;
+    pace.NoteShown(top0);
+    pace.NoteShown(top1);
+
+    CHECK(PacingPolicy::TransferExtent(240, 400, 3, false, false) == top_size);
+    CHECK(PacingPolicy::TransferExtent(480, 400, 3, true, false) == top_size);
+    constexpr u32 bottom_size = PacingPolicy::TransferExtent(480, 640, 3, true, true);
+    CHECK(bottom_size == 240 * 320 * 3);
+
+    // Not an image for the top screen. By the size before downscaling it reached into top1, and
+    // the game was held back to two images in three VBlanks.
+    CHECK(pace.FindShownTarget(bottom0, bottom_size, top_size) == 0);
+    CHECK(pace.FindShownTarget(bottom0, 480 * 640 * 3, top_size) == top1);
+}
+
 TEST_CASE("ColumnUseTracker and DepthUseTracker standalone behavior", "[video_core]") {
     using namespace VideoCore;
     ColumnUseTracker cols;
