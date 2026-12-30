@@ -872,7 +872,6 @@ bool GPU::UsesDecoder() const {
 PAddr GPU::PaceTargetOf(const Service::GSP::Command& command) {
     // As Execute fills the registers of the transfer engine and MemoryTransfer reads them
     PAddr output_start = 0;
-    u32 output_size = 0;
     u32 output_extent = 0;
     if (command.id == Service::GSP::CommandId::DisplayTransfer) {
         const auto& params = command.display_transfer;
@@ -881,9 +880,12 @@ PAddr GPU::PaceTargetOf(const Service::GSP::Command& command) {
             return 0;
         }
         output_start = VirtualToPhysicalAddress(params.out_buffer_address, 1).value_or(0) & ~7u;
-        output_size = (params.out_buffer_size & 0xFFFF) * (params.out_buffer_size >> 16) *
-                      BytesPerPixel(static_cast<Pica::PixelFormat>((params.flags >> 12) & 7));
-        output_extent = output_size;
+        const u32 scaling = (params.flags >> 24) & 3;
+        output_extent = PacingPolicy::TransferExtent(
+            params.out_buffer_size & 0xFFFF, params.out_buffer_size >> 16,
+            BytesPerPixel(static_cast<Pica::PixelFormat>((params.flags >> 12) & 7)),
+            scaling != Pica::DisplayTransferConfig::NoScale,
+            scaling == Pica::DisplayTransferConfig::ScaleXY);
     } else {
         const auto& params = command.texture_copy;
         if ((params.flags & 8) == 0) {
@@ -891,12 +893,11 @@ PAddr GPU::PaceTargetOf(const Service::GSP::Command& command) {
         }
         output_start =
             VirtualToPhysicalAddress(params.out_buffer_address, params.size).value_or(0) & ~7u;
-        output_size = params.size;
-        output_extent = output_size;
+        output_extent = params.size;
         const u32 row = (params.out_width_gap & 0xFFFF) * 16;
         const u32 gap = (params.out_width_gap >> 16) * 16;
-        if (row != 0 && gap != 0 && output_size > row) {
-            output_extent = (output_size / row - 1) * (row + gap) + row;
+        if (row != 0 && gap != 0 && params.size > row) {
+            output_extent = (params.size / row - 1) * (row + gap) + row;
         }
     }
     if (output_start == 0) {
@@ -2068,6 +2069,10 @@ void GPU::MemoryTransfer() {
         if (row != 0 && gap != 0 && output_size > row) {
             output_extent = (output_size / row - 1) * (row + gap) + row;
         }
+    } else {
+        output_extent = PacingPolicy::TransferExtent(
+            config.output_width, config.output_height, BytesPerPixel(config.output_format),
+            config.scaling != config.NoScale, config.scaling == config.ScaleXY);
     }
     const PAddr target = render_pace.FindShownTarget(output_start, output_extent, buffer_size);
     if (render_pace.ShouldHold(target, true)) {
