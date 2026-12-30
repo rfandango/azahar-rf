@@ -68,6 +68,7 @@ public:
     void SetFrameLiveness(VideoCore::FrameLiveness* liveness) override {
         res_cache.SetFrameLiveness(liveness);
     }
+    void InvalidateOutdatedUploads() override;
     void SubmitPendingWork() override;
     bool AccelerateDisplayTransfer(const Pica::DisplayTransferConfig& config) override;
     bool AccelerateTextureCopy(const Pica::DisplayTransferConfig& config) override;

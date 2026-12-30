@@ -190,6 +190,12 @@ public:
     /// Mark region as being invalidated by region_owner (nullptr if 3DS memory)
     void InvalidateRegion(PAddr addr, u32 size, SurfaceId region_owner = {});
 
+    /// At the end of a command, while the copies of memory that came with it are still there
+    /// (Memory::MemorySystem::UseGpuSnapshot): what surfaces were given from such a copy, and
+    /// the game has written anew since the copy was made, is invalid. The game's writes are
+    /// announced only where a surface is, and those came before this one was.
+    void InvalidateOutdatedUploads();
+
     /// Like InvalidateRegion, for rows of row_size bytes that start every row_stride bytes. The
     /// bytes between the rows keep their validity and owner.
     void InvalidateRows(PAddr addr, u32 row_size, u32 row_stride, u32 rows, SurfaceId region_owner);
@@ -368,6 +374,8 @@ private:
     Common::SlotVector<Sampler> slot_samplers;
     Common::SlotVector<Framebuffer> slot_framebuffers;
     SurfaceMap dirty_regions;
+    /// What was uploaded from copies of memory since InvalidateOutdatedUploads
+    std::vector<SurfaceInterval> uploads_from_copies;
     PageMap cached_pages;
     std::function<void(PAddr, u32)> on_guest_write;
     FrameLiveness* frame_liveness{};

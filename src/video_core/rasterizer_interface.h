@@ -113,6 +113,10 @@ public:
     /// Binds the active FrameLiveness instance so FlushRegion reports guest reads without globals.
     virtual void SetFrameLiveness(FrameLiveness*) {}
 
+    /// A command is done, and the copies of memory it was decoded from are about to go: forgets
+    /// what was taken from them that the game has changed in the meantime
+    virtual void InvalidateOutdatedUploads() {}
+
     /// Hands what has been drawn so far to the host GPU, for it to start on, where the
     /// rasterizer would otherwise keep it until the frame is composed
     virtual void SubmitPendingWork() {}
